@@ -4,13 +4,15 @@
 //! on first access. Each of these is an immutable segment (a Store). The inventory mounts them:
 //! - attached under the root, by key: a provider's tree;
 //! - filling a childless node of another segment: a lazy node loading (HAPI's load_into replaces the node's content
-//!   with metadata + children; such a node has no children before).
+//!   with metadata + children; such a node has no children before);
+//! - added at a path, one by one: virtual products, scenes, plugin nodes. They come after the provider's own children,
+//!   and are remembered by path: a provider's refresh drops its tree, then puts them back.
 //!
 //! Node ids are (segment << 32 | row). A filled node keeps its id: its content comes from the filling segment's root.
 //! Readers work on snapshots (an Arc). Each change makes a new snapshot and logs which child rows appeared or
 //! disappeared under which node, so a Qt model replays the changes with matching begin/end row signals.
 use crate::search::{bm25_multi, display_name, node_desc, parse, Place, SearchIndex};
-use crate::store::{Meta, Store};
+use crate::store::{Meta, NodeFields, Store, NONE};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -37,7 +39,7 @@ impl Shared {
 
 pub type NodeId = u64;
 pub const ROOT: NodeId = 0;
-const LEAF_KINDS: [&str; 2] = ["ParameterIndex", "TemplatedParameterIndex"];
+pub const LEAF_KINDS: [&str; 3] = ["ParameterIndex", "TemplatedParameterIndex", "VirtualProduct"];
 const LOG_SIZE: usize = 4096;
 
 pub fn node(seg: u32, row: u32) -> NodeId {
@@ -52,11 +54,20 @@ pub fn segment_of(shared: &Shared) -> u32 {
     shared.generation as u32 // generations start at 1: segment 0 is the root's
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Attached, // a provider's tree
+    Filling,  // its root stands for its host
+    Added,    // its root is a child of its host
+    Folder,   // like Added, but created on the way to an added node: gone when empty
+}
+
 pub struct Mount {
     pub seg: u32,
     pub shared: Arc<Shared>,
-    pub host: NodeId, // ROOT when attached
-    pub key: Box<str>, // the attach key, or the filled node's key
+    pub host: NodeId, // the filled node, or the parent of the segment's root
+    pub key: Box<str>, // the segment root's key under its parent
+    origin: Origin,
     place: Place,
     search: OnceLock<SearchIndex>,
 }
@@ -71,6 +82,12 @@ impl Mount {
     }
 }
 
+/// What add() registered, until remove(): mounted, or waiting while a provider's node takes its path.
+struct Added {
+    path: Vec<String>,
+    shared: Arc<Shared>,
+}
+
 /// Persistent maps: a version shares every entry it didn't change with the version before it, so the change log can
 /// keep thousands of versions while HAPI loads its datasets one by one (a plain map is copied whole each time).
 #[derive(Clone, Default)]
@@ -79,6 +96,9 @@ pub struct Snapshot {
     top: Vec<u32>,
     mounts: imbl::HashMap<u32, Arc<Mount>>,
     fills: imbl::HashMap<NodeId, u32>,
+    /// Segments added under a node, after its own children (those under the root are in `top`).
+    adds: imbl::HashMap<NodeId, imbl::Vector<u32>>,
+    added: imbl::Vector<Arc<Added>>,
 }
 
 impl Snapshot {
@@ -107,6 +127,11 @@ impl Snapshot {
         if id == ROOT {
             return self.top.len() as u32;
         }
+        self.own_count(id) + self.adds.get(&id).map_or(0, |a| a.len() as u32)
+    }
+
+    /// Children `id` has in its own segment, without the added ones.
+    fn own_count(&self, id: NodeId) -> u32 {
         self.at(id).map_or(0, |(st, row)| st.children(row).len() as u32)
     }
 
@@ -115,7 +140,11 @@ impl Snapshot {
             return self.top.get(i as usize).map(|&seg| node(seg, 0));
         }
         let (m, row) = self.resolve(id)?;
-        m.store().children(row).get(i as usize).map(|&c| node(m.seg, c))
+        let own = m.store().children(row);
+        if let Some(&c) = own.get(i as usize) {
+            return Some(node(m.seg, c));
+        }
+        self.adds.get(&id)?.get(i as usize - own.len()).map(|&seg| node(seg, 0))
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
@@ -124,14 +153,13 @@ impl Snapshot {
         }
         let (seg, row) = split(id);
         let m = self.mounts.get(&seg)?;
-        if row == 0 && m.host != ROOT {
-            return self.parent(m.host); // a filling segment's root stands for its host
+        let filling = m.origin == Origin::Filling;
+        match m.store().parent(row) {
+            None if filling => self.parent(m.host),
+            None => Some(m.host),
+            Some(0) if filling => Some(m.host), // a child of a filling segment's root: the filled node
+            Some(p) => Some(node(seg, p)),
         }
-        Some(match m.store().parent(row) {
-            None => ROOT,                                   // an attached segment's root
-            Some(0) if m.host != ROOT => m.host,            // a child of a filling segment's root: the filled node
-            Some(p) => node(seg, p),
-        })
     }
 
     pub fn row_in_parent(&self, id: NodeId) -> Option<u32> {
@@ -139,6 +167,10 @@ impl Snapshot {
         let (seg, row) = split(id);
         if parent == ROOT {
             return self.top.iter().position(|&s| s == seg).map(|i| i as u32);
+        }
+        if self.added_mount(id).is_some() {
+            let position = self.adds.get(&parent)?.iter().position(|&s| s == seg)?;
+            return Some(self.own_count(parent) + position as u32);
         }
         let (m, prow) = self.resolve(parent)?;
         m.store().children(prow).binary_search(&row).ok().map(|i| i as u32)
@@ -149,7 +181,21 @@ impl Snapshot {
             return self.top.iter().find(|s| self.mounts.get(*s).is_some_and(|m| &*m.key == key)).map(|&s| node(s, 0));
         }
         let (m, row) = self.resolve(id)?;
-        m.store().find_child(row, key).map(|c| node(m.seg, c))
+        if let Some(c) = m.store().find_child(row, key) {
+            return Some(node(m.seg, c));
+        }
+        self.adds.get(&id)?.iter().find(|s| self.mounts.get(*s).is_some_and(|m| &*m.key == key)).map(|&s| node(s, 0))
+    }
+
+    fn find(&self, path: &[String]) -> Option<NodeId> {
+        path.iter().try_fold(ROOT, |id, key| self.find_child(id, key))
+    }
+
+    /// The mount whose root `id` is, if it was added (or is a folder created for one).
+    fn added_mount(&self, id: NodeId) -> Option<&Mount> {
+        let (seg, row) = split(id);
+        let m = self.mounts.get(&seg).filter(|_| row == 0)?;
+        matches!(m.origin, Origin::Added | Origin::Folder).then_some(m)
     }
 
     /// The attribute key: a segment root's key is its mount key (its store calls it "").
@@ -183,6 +229,14 @@ impl Snapshot {
             above_desc: chain.iter().filter_map(|&n| self.at(n).and_then(|(st, r)| node_desc(st, r))).collect(),
             root_name: host.map(|h| self.display(h)),
         }
+    }
+
+    /// The place of a segment whose root becomes a child of `host`.
+    fn place_under(&self, host: NodeId, root_name: String) -> Place {
+        let mut place = if host == ROOT { Place::default() } else { self.place_of(host) };
+        place.above.extend(place.root_name.replace(root_name));
+        place.above_desc.extend(self.at(host).and_then(|(st, row)| node_desc(st, row)));
+        place
     }
 
     fn mounts(&self) -> Vec<&Mount> {
@@ -228,8 +282,97 @@ impl Snapshot {
             self.drop_segment(s);
         }
         self.fills.retain(|_, s| *s != seg);
+        self.adds.retain(|host, _| split(*host).0 != seg);
         self.mounts.remove(&seg);
     }
+
+    /// Inserts `shared`'s root under `host`, at row `position` (the end if None).
+    fn insert(&mut self, log: Log, shared: Arc<Shared>, host: NodeId, key: &str, origin: Origin, position: Option<u32>) {
+        let seg = segment_of(&shared);
+        let position = position.unwrap_or_else(|| self.child_count(host));
+        let place = self.place_under(host, root_name(&shared.store, key));
+        self.mounts.insert(seg, mount(seg, shared, host, key, origin, place));
+        if host == ROOT {
+            self.top.insert(position as usize, seg);
+        } else {
+            let own = self.own_count(host);
+            self.adds.entry(host).or_default().insert((position - own) as usize, seg);
+        }
+        log(self, CHANGE_INSERTED, host, position, 1);
+    }
+
+    /// Takes out the attached or added segment whose root is `id`, with all that is in it; returns the row it had.
+    fn take_out(&mut self, log: Log, id: NodeId) -> Option<u32> {
+        let (host, position) = (self.parent(id)?, self.row_in_parent(id)?);
+        if host == ROOT {
+            self.top.remove(position as usize);
+        } else {
+            let own = self.own_count(host);
+            let siblings = self.adds.get_mut(&host)?;
+            siblings.remove((position - own) as usize);
+            if siblings.is_empty() {
+                self.adds.remove(&host);
+            }
+        }
+        self.drop_segment(split(id).0);
+        log(self, CHANGE_REMOVED, host, position, 1);
+        Some(position)
+    }
+
+    /// Mounts an added node at its path, creating the missing folders.
+    fn place(&mut self, log: Log, added: &Added, position: Option<u32>) {
+        let Some((key, folders)) = added.path.split_last() else { return };
+        let mut host = ROOT;
+        for folder in folders {
+            host = self.find_child(host, folder).unwrap_or_else(|| {
+                let shared = folder_segment(folder);
+                let id = node(segment_of(&shared), 0);
+                self.insert(log, shared, host, folder, Origin::Folder, None);
+                id
+            });
+        }
+        self.insert(log, added.shared.clone(), host, key, Origin::Added, position);
+    }
+
+    /// Mounts what is registered but was dropped with the tree it sat in, unless a provider's node now has its path.
+    /// Shortest paths first: a registered folder must come before one is created in its place.
+    fn place_missing(&mut self, log: Log) {
+        let mut missing: Vec<Arc<Added>> =
+            self.added.iter().filter(|a| !self.mounts.contains_key(&segment_of(&a.shared))).cloned().collect();
+        missing.sort_by_key(|a| a.path.len());
+        for a in missing {
+            if self.find(&a.path).is_none() {
+                self.place(log, &a, None);
+            }
+        }
+    }
+
+    /// Takes out `id` and its parents as long as they are created folders with nothing left in them.
+    fn prune_folders(&mut self, log: Log, mut id: NodeId) {
+        while self.added_mount(id).is_some_and(|m| m.origin == Origin::Folder) && self.child_count(id) == 0 {
+            let parent = self.parent(id).unwrap_or(ROOT);
+            self.take_out(log, id);
+            id = parent;
+        }
+    }
+}
+
+/// Logs one step of a change: (snapshot after it, kind, host, position, count).
+type Log<'a> = &'a mut dyn FnMut(&mut Snapshot, u32, NodeId, u32, u32);
+
+/// A segment root's display name: the "name" metadata (SciQLop's rule), else its key.
+fn root_name(store: &Store, key: &str) -> String {
+    match store.get(0, "name") {
+        Some(Meta::Str(n)) if n != "AMDA" => n.to_owned(),
+        _ => key.to_owned(),
+    }
+}
+
+fn folder_segment(name: &str) -> Arc<Shared> {
+    let mut store = Store::default();
+    store.start_node(NONE, NodeFields { key: "", name, kind: "SpeasyIndex", provider: "", uid: "" });
+    store.finish();
+    Arc::new(Shared::new(store))
 }
 
 pub const CHANGE_INSERTED: u32 = 1;
@@ -281,6 +424,9 @@ pub enum MountError {
     NotChildless,
     AlreadyFilled,
     NotFinished,
+    BadPath,
+    PathTaken,
+    AlreadyMounted,
 }
 
 impl Inventory {
@@ -292,23 +438,9 @@ impl Inventory {
     pub fn attach(&self, key: &str, shared: Arc<Shared>) -> u32 {
         let seg = segment_of(&shared);
         self.change(|snap, log| {
-            let position = match snap.top.iter().position(|s| snap.mounts.get(s).is_some_and(|m| &*m.key == key)) {
-                Some(p) => {
-                    let old = snap.top.remove(p);
-                    snap.drop_segment(old);
-                    log(snap, CHANGE_REMOVED, ROOT, p as u32, 1);
-                    p
-                }
-                None => snap.top.len(),
-            };
-            let root_name = match shared.store.get(0, "name") {
-                Some(Meta::Str(n)) if n != "AMDA" => n.to_owned(),
-                _ => key.to_owned(),
-            };
-            let place = Place { root_name: Some(root_name), ..Place::default() };
-            snap.mounts.insert(seg, mount(seg, shared, ROOT, key, place));
-            snap.top.insert(position, seg);
-            log(snap, CHANGE_INSERTED, ROOT, position as u32, 1);
+            let position = snap.find_child(ROOT, key).and_then(|old| snap.take_out(log, old));
+            snap.insert(log, shared, ROOT, key, Origin::Attached, position);
+            snap.place_missing(log);
         });
         seg
     }
@@ -316,11 +448,57 @@ impl Inventory {
     pub fn detach(&self, key: &str) -> bool {
         let mut found = false;
         self.change(|snap, log| {
-            if let Some(p) = snap.top.iter().position(|s| snap.mounts.get(s).is_some_and(|m| &*m.key == key)) {
-                let old = snap.top.remove(p);
-                snap.drop_segment(old);
-                log(snap, CHANGE_REMOVED, ROOT, p as u32, 1);
+            if let Some(old) = snap.find_child(ROOT, key).filter(|&id| snap.added_mount(id).is_none()) {
+                snap.take_out(log, old);
+                snap.place_missing(log);
                 found = true;
+            }
+        });
+        found
+    }
+
+    /// Mounts `shared`'s root at `path`, replacing in place what was added there before.
+    pub fn add(&self, path: &[String], shared: Arc<Shared>) -> Result<NodeId, MountError> {
+        if path.is_empty() || path.iter().any(String::is_empty) {
+            return Err(MountError::BadPath);
+        }
+        if !shared.store.is_ready() {
+            return Err(MountError::NotFinished);
+        }
+        let seg = segment_of(&shared);
+        let mut result = Ok(node(seg, 0));
+        self.change(|snap, log| {
+            if snap.mounts.contains_key(&seg) || snap.added.iter().any(|a| segment_of(&a.shared) == seg) {
+                result = Err(MountError::AlreadyMounted);
+                return;
+            }
+            let existing = snap.find(path);
+            if existing.is_some_and(|id| snap.added_mount(id).is_none()) {
+                result = Err(MountError::PathTaken);
+                return;
+            }
+            let added = Arc::new(Added { path: path.to_vec(), shared });
+            match snap.added.iter().position(|a| a.path == path) {
+                Some(i) => drop(snap.added.set(i, added.clone())),
+                None => snap.added.push_back(added.clone()),
+            }
+            let position = existing.and_then(|id| snap.take_out(log, id));
+            snap.place(log, &added, position);
+            snap.place_missing(log); // what was added inside the replaced node
+        });
+        result
+    }
+
+    pub fn remove(&self, path: &[String]) -> bool {
+        let mut found = false;
+        self.change(|snap, log| {
+            let Some(i) = snap.added.iter().position(|a| a.path == path) else { return };
+            found = true;
+            let id = node(segment_of(&snap.added.remove(i).shared), 0);
+            if let Some(host) = snap.parent(id) {
+                snap.take_out(log, id);
+                snap.place_missing(log); // what was added inside it stays
+                snap.prune_folders(log, host);
             }
         });
         found
@@ -329,7 +507,7 @@ impl Inventory {
     /// Fills `host`, a childless node, with `shared`'s root: its metadata and children.
     pub fn fill(&self, host: NodeId, shared: Arc<Shared>) -> Result<u32, MountError> {
         let seg = segment_of(&shared);
-        if shared.store.len() == 0 {
+        if !shared.store.is_ready() {
             return Err(MountError::NotFinished);
         }
         let mut result = Ok(seg);
@@ -338,14 +516,19 @@ impl Inventory {
             if result.is_err() {
                 return;
             }
+            // Added nodes make way, then come back: the content may take their path, and changes the text they inherit.
+            for seg in snap.adds.get(&host).cloned().unwrap_or_default() {
+                snap.take_out(log, node(seg, 0));
+            }
             let (key, place) = (snap.key(host).to_owned(), snap.place_of(host));
             let children = shared.store.children(0).len() as u32;
-            snap.mounts.insert(seg, mount(seg, shared.clone(), host, &key, place));
+            snap.mounts.insert(seg, mount(seg, shared.clone(), host, &key, Origin::Filling, place));
             snap.fills.insert(host, seg);
             if children > 0 {
                 log(snap, CHANGE_INSERTED, host, 0, children);
             }
             log(snap, CHANGE_DATA, host, 0, 0);
+            snap.place_missing(log);
         });
         result.map(|_| seg)
     }
@@ -412,7 +595,7 @@ impl Inventory {
     /// Writers are serialized by `current`'s lock. Each logged step publishes its own snapshot, so a consumer replays
     /// the exact intermediate states (e.g. a replaced provider: removed, then inserted). Subscribers are notified
     /// once the snapshot and log locks are released.
-    fn change(&self, f: impl FnOnce(&mut Snapshot, &mut dyn FnMut(&mut Snapshot, u32, NodeId, u32, u32))) {
+    fn change(&self, f: impl FnOnce(&mut Snapshot, Log)) {
         {
             let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let mut snap: Snapshot = (**current).clone();
@@ -421,11 +604,10 @@ impl Inventory {
                 s.seq += 1;
                 steps.push((Change { seq: s.seq, kind, position, count, host }, Arc::new(s.clone())));
             });
+            *current = Arc::new(snap); // even with no step: removing a hidden node changes no visible row
             if steps.is_empty() {
                 return;
             }
-            let Some((_, last)) = steps.last() else { return };
-            *current = last.clone();
             let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
             log.extend(steps);
             while log.len() > LOG_SIZE {
@@ -436,8 +618,8 @@ impl Inventory {
     }
 }
 
-fn mount(seg: u32, shared: Arc<Shared>, host: NodeId, key: &str, place: Place) -> Arc<Mount> {
-    Arc::new(Mount { seg, shared, host, key: key.into(), place, search: OnceLock::new() })
+fn mount(seg: u32, shared: Arc<Shared>, host: NodeId, key: &str, origin: Origin, place: Place) -> Arc<Mount> {
+    Arc::new(Mount { seg, shared, host, key: key.into(), origin, place, search: OnceLock::new() })
 }
 
 fn check_fillable(snap: &Snapshot, host: NodeId) -> Result<u32, MountError> {
@@ -447,7 +629,8 @@ fn check_fillable(snap: &Snapshot, host: NodeId) -> Result<u32, MountError> {
     if snap.fills.contains_key(&host) {
         return Err(MountError::AlreadyFilled);
     }
-    if snap.child_count(host) > 0 {
+    let created_folder = snap.added_mount(host).is_some_and(|m| m.origin == Origin::Folder);
+    if snap.own_count(host) > 0 || created_folder {
         return Err(MountError::NotChildless);
     }
     Ok(0)

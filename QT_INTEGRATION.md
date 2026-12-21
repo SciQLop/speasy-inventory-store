@@ -79,7 +79,8 @@ speasy's inventory never exists all at once. From the code:
 So the inventory (`src/inventory.rs`) is one logical store whose pieces are immutable segments (each one a `Store`):
 - **attached under the root, by key:** a provider's tree, when it starts. Attaching the same key again replaces it;
 - **filling a childless node:** a lazy node loading. The node keeps its id, and its content comes from the filling
-  segment's root.
+  segment's root;
+- **added at a path:** one product at a time (virtual products, scenes, plugin nodes), after the provider's own children.
 
 Node ids are `segment << 32 | row`, and the root is 0.
 - **Readers take a snapshot:** an `Arc`, immutable, read with no lock and no GIL.
@@ -265,8 +266,7 @@ This removes the last objects, but touches every cast of `internalPointer()`.
 **Search:**
 - **The inventory returns `(node, raw score)`** for the fuzzy and BM25F signals. SciQLop keeps fusing them with its
   embeddings; the stable keys are `speasy_id`, or the key path.
-- **Plugin and virtual-product nodes** aren't in speasy's inventory. SciQLop keeps a small corpus for them, or they get
-  mounted as segments too.
+- **Plugin and virtual-product nodes** are added to the inventory with `add(path, store)`, so the same search covers them.
 
 ## What this doesn't cover yet
 

@@ -121,7 +121,18 @@ speasy's inventory never exists all at once:
 
 A single store, frozen once, can't follow that. So the inventory is one logical store made of immutable segments:
 - **a provider's tree is attached under the root** when it starts, and a refresh replaces it;
-- **a lazy node is filled in place** by a segment holding its new content, and keeps its id.
+- **a lazy node is filled in place** by a segment holding its new content, and keeps its id;
+- **a product is added at a path**, one by one: virtual products, scenes, plugin nodes (`add(path, store)`, `remove(path)`).
+
+Rules for added products (`tests/test_added.py`):
+- Adding or removing one is one logged row, so a view keeps its expansion and selection. Adding at the same path again
+  replaces it in place.
+- Missing folders are created, and go away with the last product in them.
+- Under a provider's node, they come after its own children.
+- They are remembered by path until `remove(path)`: a refresh drops the provider's tree, then puts them back with the same ids.
+- A provider's own node can't be replaced. If one appears later at the path of an added product, it hides the product until it goes.
+- The store holds a product's description only. The Python function behind it stays with its owner (speasy's registry, SciQLop's
+  providers).
 
 Each change publishes a new snapshot and logs which rows appeared or disappeared, so Qt models follow it without
 resetting. Search over the segments gives exactly the results of one store, BM25F included (corpus-wide statistics).
@@ -223,7 +234,7 @@ Notes:
 - embeddings (model2vec: model, download, cache, cosine);
 - fusing the signals (`score_query` bands, `merge_scores` strategies);
 - the UI's progressive streaming;
-- non-speasy rows (virtual products, scenes, plugin nodes). These need an ingest path into the store, or a second small corpus on the SciQLop side.
+- non-speasy rows (virtual products, scenes, plugin nodes). The store takes them with `add(path, store)`; SciQLop doesn't use it yet.
 
 The store returns `(row, raw score)` per signal, and the existing merging takes it from there.
 

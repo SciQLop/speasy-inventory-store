@@ -324,7 +324,7 @@ impl PyStore {
     }
 
     /// Builds SciQLop's search corpus (one path and one meta text per leaf) and its BM25F index.
-    #[pyo3(signature = (leaf_kinds=vec!["ParameterIndex".to_owned(), "TemplatedParameterIndex".to_owned()]))]
+    #[pyo3(signature = (leaf_kinds=inventory::LEAF_KINDS.map(str::to_owned).to_vec()))]
     fn build_search(&self, py: Python, leaf_kinds: Vec<String>) -> usize {
         let kinds: Vec<&str> = leaf_kinds.iter().map(String::as_str).collect();
         let shared = &self.shared;
@@ -396,17 +396,23 @@ impl PyInventory {
         self.inner.detach(key)
     }
 
+    /// Puts `store`'s root at `path` (attribute keys from the root) and returns its node. For what is registered one
+    /// by one next to the providers' trees: virtual products, scenes, plugin nodes. Missing folders are created;
+    /// adding at the same path again replaces it in place. It stays until remove(path), whatever happens to the
+    /// provider's tree it sits in. A provider's own node can't be replaced; one that appears later at that path hides
+    /// the added one until it goes.
+    fn add(&self, path: Vec<String>, store: PyRef<'_, PyStore>) -> PyResult<u64> {
+        self.inner.add(&path, store.shared.clone()).map_err(|e| mount_error(e, &path.join("//")))
+    }
+
+    /// Takes out what add() put at `path`, with the folders created for it that end up empty. False if nothing was.
+    fn remove(&self, path: Vec<String>) -> bool {
+        self.inner.remove(&path)
+    }
+
     /// Fills the childless node `host` with `store`'s root (its metadata and children). Returns its segment.
     fn fill(&self, host: u64, store: PyRef<'_, PyStore>) -> PyResult<u32> {
-        use inventory::MountError::*;
-        self.inner.fill(host, store.shared.clone()).map_err(|e| {
-            PyValueError::new_err(match e {
-                NotAHost => format!("node {host:#x} is not in this inventory"),
-                NotChildless => format!("node {host:#x} has children: only a childless (lazy) node can be filled"),
-                AlreadyFilled => format!("node {host:#x} is already filled"),
-                NotFinished => "the store is empty: build it and call finish() first".to_owned(),
-            })
-        })
+        self.inner.fill(host, store.shared.clone()).map_err(|e| mount_error(e, &format!("node {host:#x}")))
     }
 
     #[getter]
@@ -465,6 +471,19 @@ impl PyInventory {
     fn __inventory_db_c_api__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         PyCapsule::new_with_value(py, capi_db::DbCapsule(capi_db::api(&self.inner)), capi_db::DB_CAPSULE_NAME)
     }
+}
+
+fn mount_error(error: inventory::MountError, target: &str) -> PyErr {
+    use inventory::MountError::*;
+    PyValueError::new_err(match error {
+        NotAHost => format!("{target} is not in this inventory"),
+        NotChildless => format!("{target} has children: only a childless (lazy) node can be filled"),
+        AlreadyFilled => format!("{target} is already filled"),
+        NotFinished => "the store is empty or unfinished: build it and call finish() first".to_owned(),
+        BadPath => format!("bad path {target:?}: it needs at least one key, and no empty one"),
+        PathTaken => format!("{target} is a provider's own node: it can't be replaced"),
+        AlreadyMounted => "this store is already in the inventory: build another one".to_owned(),
+    })
 }
 
 #[pyfunction]

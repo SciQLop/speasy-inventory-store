@@ -7,6 +7,8 @@ A native store for [speasy](https://github.com/SciQLop/speasy)'s inventory, writ
 - **Searchable:** SciQLop's product search (fuzzy matching and BM25F) runs inside the store, on all cores.
 - **Grows lazily:** providers and lazy nodes attach as speasy loads them; every change is logged, so views follow
   it row by row.
+- **Takes products added one by one** at any path (`add`, `remove`): virtual products, scenes, plugin nodes. They survive
+  a provider's refresh.
 - **Readable from C/C++ without the GIL**, through a database-like C interface: one connection number, pinned
   versions, copied results, a status for every call. A wrong id gives an error code, never a crash.
 

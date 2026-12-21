@@ -80,11 +80,11 @@ pub fn node_desc(st: &Store, row: u32) -> Option<String> {
 
 pub fn leaf_texts(st: &Store, row: u32, place: &Place) -> (String, String) {
     let chain = ancestors(st, row, place);
-    let name = display_name(st, row);
     let shown = |a: u32| match (&place.root_name, a) {
         (Some(root), 0) => root.clone(),
         _ => display_name(st, a),
     };
+    let name = shown(row);
     let path = place.above.iter().cloned().chain(chain.iter().map(|&a| shown(a))).chain([name.clone()])
         .collect::<Vec<_>>().join(" ");
     let description = place.above_desc.iter().cloned().chain(chain.iter().filter_map(|&a| node_desc(st, a)))

@@ -114,6 +114,11 @@ impl Store {
         self.by_uid = (0..n as u32).rev().map(|i| ((self.provider[i as usize], self.uid[i as usize]), i)).collect();
     }
 
+    /// Holds a tree and finish() ran: it can be mounted.
+    pub fn is_ready(&self) -> bool {
+        self.len() > 0 && self.child_start.len() == self.len() + 1
+    }
+
     pub fn len(&self) -> usize {
         self.name.len()
     }
