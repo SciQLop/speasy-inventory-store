@@ -11,7 +11,6 @@
 //! disappeared under which node, so a Qt model replays the changes with matching begin/end row signals.
 use crate::search::{bm25_multi, display_name, node_desc, parse, Place, SearchIndex};
 use crate::store::{Meta, Store};
-use hashbrown::HashMap;
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -68,12 +67,14 @@ impl Mount {
     }
 }
 
+/// Persistent maps: a version shares every entry it didn't change with the version before it, so the change log can
+/// keep thousands of versions while HAPI loads its datasets one by one (a plain map is copied whole each time).
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub seq: u64,
     top: Vec<u32>,
-    mounts: HashMap<u32, Arc<Mount>>,
-    fills: HashMap<NodeId, u32>,
+    mounts: imbl::HashMap<u32, Arc<Mount>>,
+    fills: imbl::HashMap<NodeId, u32>,
 }
 
 impl Snapshot {

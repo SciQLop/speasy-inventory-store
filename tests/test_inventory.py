@@ -1,6 +1,7 @@
 """An inventory made of segments must look and search exactly like one store holding everything, while providers
 attach one by one, lazy nodes fill in, and providers get replaced."""
 import math
+import os
 
 import pytest
 
@@ -203,3 +204,29 @@ def test_mounting_shares_the_store():
     inv.attach("x", s)
     with pytest.raises(ValueError, match="shared"):
         s.add(0, "y", "y", "SpeasyIndex", "p", "y")
+
+
+def _rss_mb():
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2 ** 20
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/statm"), reason="reads Linux's resident memory")
+def test_many_lazy_loads_keep_memory_flat():
+    """HAPI loads each dataset on first access: thousands of fills. Each logged version must share the tables of
+    the versions before it, not copy them, or the change log holds thousands of full copies."""
+    count = 4000
+    s = NativeStore()
+    s.add(None, "", "srv", "HapiServerIndex", "hapi", "srv", {"hapi_loaded": True})
+    for i in range(count):
+        s.add(0, f"ds{i}", f"ds{i}", "HapiDatasetIndex", "hapi", f"srv/ds{i}", {"hapi_loaded": False})
+    s.finish()
+    inv = Inventory()
+    inv.attach("srv", s)
+    srv = inv.find_child(ROOT, "srv")
+    datasets = [loaded_dataset() for _ in range(count)]
+    hosts = inv.children(srv)
+    before = _rss_mb()
+    for host, dataset in zip(hosts, datasets):
+        inv.fill(host, dataset)
+    assert _rss_mb() - before < 60
