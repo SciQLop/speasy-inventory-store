@@ -302,3 +302,18 @@ def test_subscribing_while_disconnecting_leaves_no_subscription_behind():
         print("leftover", len(calls))
     """)
     assert "leftover 0" in result.stdout, result.stdout + result.stderr
+
+
+def test_the_tooltip_escapes_html():
+    """A description like "n<1e5 & T>1" is text: unescaped, Qt reads it as markup and drops part of it."""
+    s = NativeStore()
+    s.add(None, "", "p", "SpeasyIndex", "p", "p")
+    s.add(0, "x", "x", "ParameterIndex", "p", "x", {"name": "x<y", "CATDESC": "n<1e5 & T>1"})
+    s.finish()
+    inv = Inventory()
+    inv.attach("p", s)
+    api, conn = connect(inv)
+    status, tip = text(api, conn, CURRENT, inv.find_child(inv.find_child(ROOT, "p"), "x"), TOOLTIP)
+    assert status == OK
+    assert "<b>CATDESC:</b> n&lt;1e5 &amp; T&gt;1" in tip and "<h3>x&lt;y</h3>" in tip
+    api.disconnect(conn)

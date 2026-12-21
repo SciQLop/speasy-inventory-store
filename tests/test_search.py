@@ -69,3 +69,20 @@ def test_bm25_equals_sciqlop(store):
         got = dict(store.bm25(query))
         assert got.keys() == expected.keys(), query
         assert all(math.isclose(got[k], v, rel_tol=1e-9) for k, v in expected.items()), query
+
+
+@pytest.mark.parametrize("stop, query, kept", [
+    ("2020-01-01T00:30:00+01:00", "after:2019-12-31T23:45:00", False),  # 23:30 UTC: an offset moves it back
+    ("2020-01-01T00:30:00-01:00", "after:2020-01-01T01:00:00", True),   # 01:30 UTC
+    ("2020-01-01T00:00:00.900Z", "after:2020-01-01T00:00:00.500Z", True),  # fractions of a second count
+    ("2020-01-01T00:00:00.100Z", "after:2020-01-01T00:00:00.500Z", False),
+    ("2020-01-01T00:00Z", "after:2020-01-01", True),
+])
+def test_dates_compare_as_instants(stop, query, kept):
+    """As SciQLopPlots' QDateTime comparison: the UTC offset applies, milliseconds count."""
+    s = NativeStore()
+    s.add(None, "", "p", "SpeasyIndex", "p", "p")
+    s.add(0, "x", "x", "ParameterIndex", "p", "x", {"start_date": "2000-01-01T00:00Z", "stop_date": stop})
+    s.finish()
+    s.build_search()
+    assert bool(s.search(query)) is kept

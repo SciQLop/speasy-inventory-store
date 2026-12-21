@@ -411,7 +411,7 @@ fn free_text_score(tokens: &[Vec<char>], path: &str, meta: &str) -> i32 {
 pub struct Filter {
     pub field: String,
     pub value: String,
-    date: Option<[u32; 6]>,
+    date: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -476,18 +476,65 @@ pub fn parse(input: &str) -> Query {
     q
 }
 
-/// "YYYY-MM-DD[THH:MM[:SS[.fff]]]..." -> [y, m, d, H, M, S]. simplify: ignores the UTC offset (Qt applies it).
-fn iso(s: &str) -> Option<[u32; 6]> {
-    let num = |a: usize, b: usize| s.get(a..b).filter(|x| x.bytes().all(|c| c.is_ascii_digit()))?.parse().ok();
-    let date = [num(0, 4)?, num(5, 7)?, num(8, 10)?];
-    if s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+/// An instant: milliseconds since 1970-01-01 UTC.
+type Instant = i64;
+
+/// "YYYY-MM-DD[(T| )HH:MM[:SS[.fff]]][Z|±HH:MM|±HHMM]" as an instant. No offset means UTC: speasy's dates are UTC,
+/// and SciQLopPlots builds its short query dates ("2020", "2020-03") in UTC too.
+fn iso(s: &str) -> Option<Instant> {
+    let b = s.as_bytes();
+    let num = |a: usize, e: usize| -> Option<i64> {
+        s.get(a..e).filter(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit()))?.parse().ok()
+    };
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
         return None;
     }
-    let time = match s.as_bytes().get(10) {
-        Some(b'T') | Some(b' ') => [num(11, 13)?, num(14, 16)?, num(17, 19).unwrap_or(0)],
-        _ => [0, 0, 0],
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (mut h, mut mi, mut sec, mut ms, mut rest) = (0, 0, 0, 0, 10);
+    if matches!(b.get(10), Some(b'T') | Some(b' ')) {
+        (h, mi, rest) = (num(11, 13)?, num(14, 16)?, 16);
+        if b.get(16) == Some(&b':') {
+            (sec, rest) = (num(17, 19)?, 19);
+            if b.get(19) == Some(&b'.') {
+                let digits = s[20..].bytes().take_while(u8::is_ascii_digit).count();
+                let frac = &s[20..20 + digits];
+                ms = format!("{frac:0<3}").get(..3)?.parse().ok()?;
+                rest = 20 + digits;
+            }
+        }
+    }
+    let offset_min = utc_offset_minutes(&s[rest..])?;
+    let seconds = days_from_civil(y, m, d) * 86400 + h * 3600 + mi * 60 + sec - offset_min * 60;
+    Some(seconds * 1000 + ms)
+}
+
+fn utc_offset_minutes(tail: &str) -> Option<i64> {
+    let sign = match tail.as_bytes().first() {
+        None => return Some(0),
+        Some(b'Z') | Some(b'z') if tail.len() == 1 => return Some(0),
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return None,
     };
-    Some([date[0], date[1], date[2], time[0], time[1], time[2]])
+    let digits: String = tail[1..].chars().filter(|c| *c != ':').collect();
+    if digits.len() != 4 || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(sign * (digits[..2].parse::<i64>().ok()? * 60 + digits[2..].parse::<i64>().ok()?))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date: http://howardhinnant.github.io/date_algorithms.html
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn at(y: i64, m: i64, d: i64, end: bool) -> Instant {
+    days_from_civil(y, m, d) * 86_400_000 + if end { 86_399_000 } else { 0 }
 }
 
 fn days_in_month(y: u32, m: u32) -> u32 {
@@ -499,22 +546,20 @@ fn days_in_month(y: u32, m: u32) -> u32 {
     }
 }
 
-/// QueryParser's parse_partial_date: "2020", "2020-3", "2020-03-15" or an ISO datetime.
-fn partial_date(v: &str, end: bool) -> Option<[u32; 6]> {
+/// QueryParser's parse_partial_date: "2020", "2020-3", "2020-03-15" (start or end of the period) or an ISO datetime.
+fn partial_date(v: &str, end: bool) -> Option<Instant> {
     let parts: Vec<&str> = v.split('-').collect();
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    let (eod, sod) = ([23, 59, 59], [0, 0, 0]);
-    let t = if end { eod } else { sod };
     match parts.as_slice() {
         [y] if y.len() == 4 && digits(y) => {
             let y = y.parse().ok()?;
-            Some(if end { [y, 12, 31, 23, 59, 59] } else { [y, 1, 1, 0, 0, 0] })
+            Some(if end { at(y, 12, 31, true) } else { at(y, 1, 1, false) })
         }
         [y, m] if y.len() == 4 && digits(y) && (1..=2).contains(&m.len()) && digits(m) => {
-            let (y, m) = (y.parse().ok()?, m.parse().ok()?);
-            Some([y, m, if end { days_in_month(y, m) } else { 1 }, t[0], t[1], t[2]])
+            let (y, m): (i64, i64) = (y.parse().ok()?, m.parse().ok()?);
+            Some(at(y, m, if end { days_in_month(y as u32, m as u32) as i64 } else { 1 }, end))
         }
-        _ if v.len() == 10 => iso(v).map(|d| [d[0], d[1], d[2], t[0], t[1], t[2]]),
+        _ if v.len() == 10 => iso(v).map(|t| t + if end { 86_399_000 } else { 0 }),
         _ => iso(v),
     }
 }

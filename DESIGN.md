@@ -228,8 +228,11 @@ Notes:
 The store returns `(row, raw score)` per signal, and the existing merging takes it from there.
 
 **Not ported:**
-- `type:`, which needs SciQLop's ParameterType (`data_serie_type`). It should become a column computed at ingest.
-- Qt's UTC-offset handling in date filters.
+- `type:`, which needs SciQLop's ParameterType (`data_serie_type`). It should become a column computed at ingest; the
+  store-backed tree needs the same type for its icons.
+
+Dates compare as UTC instants to the millisecond, with their offset applied. A date without an offset counts as UTC,
+where Qt would read it as local time.
 
 ¹ Measured as RSS since the second round. The first version held 77 MB but added 151 MB: its build garbage stayed
 scattered. Terms are now 64-bit hashes and postings one exactly-sized flat array, built in bounded chunks, in 0.28 s on

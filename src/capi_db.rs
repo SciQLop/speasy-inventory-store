@@ -246,6 +246,10 @@ fn snapshot(conn: Conn, version: u64) -> Result<Arc<Snapshot>, i32> {
     c.pins.get(&version).map(|(s, _)| s.clone()).ok_or(BAD_VERSION)
 }
 
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn send_text(sink: TextSink, ctx: *mut c_void, text: &str) {
     sink(ctx, text.as_ptr() as *const c_char, text.len());
 }
@@ -432,9 +436,9 @@ extern "C" fn text(conn: Conn, version: u64, id: NodeId, which: u32, sink: Optio
             TEXT_PROVIDER => send_text(sink, ctx, st.provider(row)),
             TEXT_UID => send_text(sink, ctx, st.uid(row)),
             TEXT_TOOLTIP => {
-                let mut html = format!("<h3>{}</h3>", s.display(id));
+                let mut html = format!("<h3>{}</h3>", escape_html(&s.display(id)));
                 for (k, v) in st.raw_meta(row) {
-                    html += &format!("<br/><b>{}:</b> {}", st.s.str(k), meta_text(st, v));
+                    html += &format!("<br/><b>{}:</b> {}", escape_html(st.s.str(k)), escape_html(&meta_text(st, v)));
                 }
                 send_text(sink, ctx, &html);
             }
