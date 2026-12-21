@@ -11,8 +11,9 @@
  * - Every function returns a status (INV_OK = 0) and writes results to out-parameters or sinks.
  * - Strings passed to sinks are valid during the sink call only: copy them (QString::fromUtf8 copies anyway).
  * - The inventory changes (lazy providers, lazy nodes, refreshes): `subscribe`'s notify runs on the changing thread
- *   (post an event, never call back); then `changes(after_version)` lists each change with the version it leads to:
- *   emit the begin signal, pin that version (and unpin the old), emit the end signal.
+ *   with no inventory lock held: it may call back in, but the usual answer is to post an event; then
+ *   `changes(after_version)` lists each change with the version it leads to: emit the begin signal, pin that version
+ *   (and unpin the old), emit the end signal. A version changes() reports stays pinnable until it returns.
  * - Any thread may call; no GIL is needed. Strings in are UTF-8 (pointer + length).
  */
 #pragma once
@@ -76,7 +77,7 @@ typedef struct
     uint32_t kind;
     int64_t int_value;
     double float_value;
-    InvDbStr text; /* valid during the sink call */
+    InvDbStr text; /* valid during the sink call; a list, tuple or dict gives its JSON here */
 } InvDbValue;
 
 typedef struct
@@ -119,6 +120,7 @@ typedef struct InventoryDbApi
     int32_t (*unpin)(uint64_t conn, uint64_t version);
     int32_t (*subscribe)(uint64_t conn, InvDbNotify notify, void* ctx, uint64_t* token);
     int32_t (*unsubscribe)(uint64_t conn, uint64_t token);
+    /* INV_BAD_VERSION for a version after the current one */
     int32_t (*changes)(uint64_t conn, uint64_t after_version, InvDbChangeSink sink, void* ctx);
     int32_t (*node)(uint64_t conn, uint64_t version, uint64_t node, InvNodeInfo* info);
     int32_t (*child)(uint64_t conn, uint64_t version, uint64_t node, uint32_t i, uint64_t* child);
@@ -134,6 +136,9 @@ typedef struct InventoryDbApi
     int32_t (*search)(uint64_t conn, uint64_t version, const char* query, size_t len, InvDbHitsSink sink, void* ctx);
     int32_t (*bm25)(uint64_t conn, uint64_t version, const char* text, size_t len, InvDbHitsSink sink, void* ctx);
     const void* reserved; /* used by connect() only */
+    /* Appended entries: present when struct_size covers them. */
+    /* Builds the search indexes now (in parallel) instead of on the first search; call it off the GUI thread. */
+    int32_t (*prepare_search)(uint64_t conn, uint64_t version);
 } InventoryDbApi;
 
 #ifdef __cplusplus

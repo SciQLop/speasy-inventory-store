@@ -102,6 +102,17 @@ pub fn value_of(st: &Store, v: u32) -> InvValue {
     out
 }
 
+/// Passes `v` to `sink`; a list, tuple or dict carries its JSON text, valid during the call.
+fn with_value(st: &Store, v: u32, sink: impl FnOnce(&InvValue)) {
+    let mut value = value_of(st, v);
+    let json;
+    if matches!(value.kind, INV_LIST | INV_TUPLE | INV_DICT) {
+        json = meta_text(st, v);
+        value.text = InvStr::of(&json);
+    }
+    sink(&value);
+}
+
 /// Any value as text: strings as is, scalars printed, composites as JSON.
 pub fn meta_text(st: &Store, v: u32) -> String {
     if v & OTHER == 0 {
@@ -137,6 +148,8 @@ pub struct InventoryDbApi {
     pub bm25: extern "C" fn(Conn, u64, *const c_char, usize, Option<HitsSink>, *mut c_void) -> i32,
     /// The inventory this table connects to: used by `connect` only, while the capsule is alive.
     pub reserved: *const c_void,
+    // Appended after `reserved`: new entries only ever go at the end; `struct_size` tells a consumer they exist.
+    pub prepare_search: extern "C" fn(Conn, u64) -> i32,
 }
 
 /// Owns the capsule's reference on the inventory.
@@ -171,6 +184,7 @@ pub fn api(inv: &Arc<Inventory>) -> InventoryDbApi {
         search,
         bm25,
         reserved: Arc::into_raw(inv.clone()) as *const c_void,
+        prepare_search,
     }
 }
 
@@ -178,6 +192,9 @@ struct Connection {
     inventory: Arc<Inventory>,
     pins: HashMap<u64, (Arc<Snapshot>, u32)>,
     subscriptions: Vec<u64>,
+    /// The versions a changes() call in progress reported: pinnable even if writes push them out of the log
+    /// before its sink pins them.
+    reported: HashMap<u64, Arc<Snapshot>>,
 }
 
 #[derive(Default)]
@@ -246,7 +263,8 @@ extern "C" fn connect(api: *const InventoryDbApi, conn: *mut Conn) -> i32 {
         let mut reg = registry();
         reg.next += 1;
         let id = reg.next;
-        reg.connections.insert(id, Connection { inventory, pins: HashMap::new(), subscriptions: Vec::new() });
+        reg.connections.insert(id, Connection { inventory, pins: HashMap::new(), subscriptions: Vec::new(),
+                                                reported: HashMap::new() });
         out(conn, id)
     })
 }
@@ -268,10 +286,10 @@ extern "C" fn current_version(conn: Conn, version: *mut u64) -> i32 {
 /// Keeps version `version` readable by this connection until unpinned (pins count).
 extern "C" fn pin(conn: Conn, version: u64) -> i32 {
     guarded(|| {
-        let inventory = inventory_of(conn)?;
-        let snap = inventory.snapshot_at(version).ok_or(BAD_VERSION)?;
+        let logged = inventory_of(conn)?.snapshot_at(version);
         let mut reg = registry();
         let c = reg.connections.get_mut(&conn).ok_or(BAD_CONNECTION)?;
+        let snap = logged.or_else(|| c.reported.get(&version).cloned()).ok_or(BAD_VERSION)?;
         c.pins.entry(version).or_insert((snap, 0)).1 += 1;
         Ok(())
     })
@@ -293,8 +311,14 @@ extern "C" fn unpin(conn: Conn, version: u64) -> i32 {
 extern "C" fn subscribe(conn: Conn, notify: Option<Notify>, ctx: *mut c_void, token: *mut u64) -> i32 {
     guarded(|| {
         let notify = notify.ok_or(BAD_ARGUMENT)?;
-        let t = inventory_of(conn)?.subscribe(notify, ctx);
-        registry().connections.get_mut(&conn).ok_or(BAD_CONNECTION)?.subscriptions.push(t);
+        if token.is_null() {
+            return Err(BAD_ARGUMENT);
+        }
+        // One registry lock across both steps: a disconnect in between would leave a subscription it never sees.
+        let mut reg = registry();
+        let c = reg.connections.get_mut(&conn).ok_or(BAD_CONNECTION)?;
+        let t = c.inventory.subscribe(notify, ctx);
+        c.subscriptions.push(t);
         out(token, t)
     })
 }
@@ -317,10 +341,31 @@ extern "C" fn unsubscribe(conn: Conn, token: u64) -> i32 {
 extern "C" fn changes(conn: Conn, after_version: u64, sink: Option<ChangeSink>, ctx: *mut c_void) -> i32 {
     guarded(|| {
         let sink = sink.ok_or(BAD_ARGUMENT)?;
-        let list = inventory_of(conn)?.changes_since(after_version).map_err(|_| RESET_NEEDED)?;
+        let inventory = inventory_of(conn)?;
+        if after_version > inventory.snapshot().seq {
+            return Err(BAD_VERSION);
+        }
+        let list = inventory.changes_since(after_version).map_err(|_| RESET_NEEDED)?;
+        set_reported(conn, list.iter().map(|(c, snap)| (c.seq, snap.clone())))?;
         for (change, _) in &list {
             sink(ctx, change);
         }
+        set_reported(conn, std::iter::empty())
+    })
+}
+
+fn set_reported(conn: Conn, versions: impl Iterator<Item = (u64, Arc<Snapshot>)>) -> Result<(), i32> {
+    let mut reg = registry();
+    match reg.connections.get_mut(&conn) {
+        Some(c) => c.reported = versions.collect(),
+        None => return Ok(()), // disconnected from inside the sink: nothing left to keep
+    }
+    Ok(())
+}
+
+extern "C" fn prepare_search(conn: Conn, version: u64) -> i32 {
+    guarded(|| {
+        snapshot(conn, version)?.prepare_search();
         Ok(())
     })
 }
@@ -407,8 +452,7 @@ extern "C" fn meta(conn: Conn, version: u64, id: NodeId, key: *const c_char, len
         let (st, row) = s.at(id).ok_or(NOT_FOUND)?;
         let k = st.s.get(input(key, len)?).ok_or(NOT_FOUND)?;
         let (_, v) = st.raw_meta(row).find(|(kk, _)| *kk == k).ok_or(NOT_FOUND)?;
-        let value = value_of(st, v);
-        sink(ctx, key, len, &value);
+        with_value(st, v, |value| sink(ctx, key, len, value));
         Ok(())
     })
 }
@@ -420,7 +464,7 @@ extern "C" fn meta_all(conn: Conn, version: u64, id: NodeId, sink: Option<MetaSi
         let (st, row) = s.at(id).ok_or(NOT_FOUND)?;
         for (k, v) in st.raw_meta(row) {
             let key = st.s.str(k);
-            sink(ctx, key.as_ptr() as *const c_char, key.len(), &value_of(st, v));
+            with_value(st, v, |value| sink(ctx, key.as_ptr() as *const c_char, key.len(), value));
         }
         Ok(())
     })

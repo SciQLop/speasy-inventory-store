@@ -14,7 +14,8 @@ use crate::store::{Meta, Store};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One segment: a store plus what is derived from it lazily; shared by its Python object and the inventory.
@@ -187,6 +188,13 @@ impl Snapshot {
         m
     }
 
+    /// Builds every segment's search index now, in parallel, instead of on the first search.
+    pub fn prepare_search(&self) {
+        self.mounts().par_iter().for_each(|m| {
+            m.search();
+        });
+    }
+
     /// SciQLop's flat filter pass over every segment: (node, fuzzy score).
     pub fn search(&self, query: &str) -> Vec<(NodeId, i32)> {
         let q = parse(query);
@@ -239,11 +247,28 @@ pub struct Change {
 
 pub type Notify = extern "C" fn(ctx: *mut c_void);
 
+struct Subscriber {
+    token: u64,
+    notify: Notify,
+    ctx: usize,
+    active: AtomicBool,
+    calling: Mutex<()>, // held during a call: unsubscribe() waits on it
+}
+
+thread_local! {
+    /// Subscribers this thread is notifying right now: a callback may write or unsubscribe without deadlocking.
+    static NOTIFYING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn notifying(token: u64) -> bool {
+    NOTIFYING.with(|n| n.borrow().contains(&token))
+}
+
 #[derive(Default)]
 pub struct Inventory {
     current: Mutex<Arc<Snapshot>>,
     log: Mutex<VecDeque<(Change, Arc<Snapshot>)>>,
-    subscribers: Mutex<Vec<(u64, Notify, usize)>>,
+    subscribers: Mutex<Vec<Arc<Subscriber>>>,
     next_token: AtomicU64,
 }
 
@@ -344,12 +369,41 @@ impl Inventory {
 
     pub fn subscribe(&self, notify: Notify, ctx: *mut c_void) -> u64 {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
-        self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).push((token, notify, ctx as usize));
+        let subscriber = Subscriber { token, notify, ctx: ctx as usize, active: AtomicBool::new(true),
+                                      calling: Mutex::new(()) };
+        self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(subscriber));
         token
     }
 
+    /// Once it returns, `token`'s callback is not running and won't run again (from inside that callback, it
+    /// returns at once: the call in progress is the caller's own).
     pub fn unsubscribe(&self, token: u64) {
-        self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).retain(|(t, _, _)| *t != token);
+        let removed = {
+            let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            subscribers.iter().position(|s| s.token == token).map(|i| subscribers.remove(i))
+        };
+        if let Some(s) = removed {
+            s.active.store(false, Ordering::Release);
+            if !notifying(token) {
+                drop(s.calling.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    }
+
+    /// Called with no inventory lock held, so a callback may call back in. A write from inside a callback doesn't
+    /// notify that same callback again: it reads every change with changes() once it returns.
+    /// simplify: two writer threads whose callbacks each unsubscribe the other's can deadlock; post an event instead.
+    fn notify_all(&self) {
+        let subscribers: Vec<Arc<Subscriber>> = self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for s in subscribers.iter().filter(|s| !notifying(s.token)) {
+            let _calling = s.calling.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.active.load(Ordering::Acquire) {
+                continue;
+            }
+            NOTIFYING.with(|n| n.borrow_mut().push(s.token));
+            (s.notify)(s.ctx as *mut c_void);
+            NOTIFYING.with(|n| n.borrow_mut().pop());
+        }
     }
 
     /// Writers are serialized by `current`'s lock. Each logged step publishes its own snapshot, so a consumer replays
@@ -375,12 +429,7 @@ impl Inventory {
                 log.pop_front();
             }
         }
-        // Notified under the lock: unsubscribe() then waits for a call in progress, so a consumer that unsubscribed
-        // can be destroyed safely. Callbacks must only post an event (calling back into the inventory would deadlock).
-        let subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, notify, ctx) in subscribers.iter() {
-            notify(*ctx as *mut c_void);
-        }
+        self.notify_all();
     }
 }
 

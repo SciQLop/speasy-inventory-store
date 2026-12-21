@@ -4,6 +4,9 @@ out-pointers and callbacks, small buffers. Every call must return a status; none
 import ctypes as C
 import os
 import random
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
@@ -60,7 +63,8 @@ Api._fields_ = [("abi_version", C.c_uint32), ("struct_size", C.c_uint32),
                 ("meta", C.CFUNCTYPE(I32, U64, U64, U64, C.c_char_p, C.c_size_t, META, P)),
                 ("meta_all", C.CFUNCTYPE(I32, U64, U64, U64, META, P)),
                 ("search", C.CFUNCTYPE(I32, U64, U64, C.c_char_p, C.c_size_t, HITS, P)),
-                ("bm25", C.CFUNCTYPE(I32, U64, U64, C.c_char_p, C.c_size_t, HITS, P)), ("reserved", P)]
+                ("bm25", C.CFUNCTYPE(I32, U64, U64, C.c_char_p, C.c_size_t, HITS, P)), ("reserved", P),
+                ("prepare_search", C.CFUNCTYPE(I32, U64, U64))]
 
 _get_pointer = C.pythonapi.PyCapsule_GetPointer
 _get_pointer.restype, _get_pointer.argtypes = C.c_void_p, [C.py_object, C.c_char_p]
@@ -190,3 +194,111 @@ def test_installed_header_matches_the_binary():
     assert f"#define INVENTORY_DB_ABI_VERSION {api.abi_version}u" in header
     assert '#define INVENTORY_DB_CAPSULE_NAME "speasy.inventory_db.v1"' in header
     api.disconnect(conn)
+
+
+def meta_values(api, conn, version, node):
+    out = {}
+    def sink(ctx, k, n, value):
+        v = value.contents
+        out[C.string_at(k, n).decode()] = (v.kind, C.string_at(v.text.ptr, v.text.len).decode() if v.text.ptr else None)
+    assert api.meta_all(conn, version, node, META(sink), None) == OK
+    return out
+
+
+def test_composite_values_come_with_their_json_text():
+    """spz_shape, FILLVAL and LABL_PTR_* are lists or tuples: C++ reads them from the JSON text."""
+    s = NativeStore()
+    s.add(None, "", "cda", "SpeasyIndex", "cda", "cda")
+    s.add(0, "b", "b", "ParameterIndex", "cda", "b", {"spz_shape": (3,), "FILLVAL": [-1e31, 0], "d": {"a": 1}})
+    s.finish()
+    inv = Inventory()
+    inv.attach("cda", s)
+    api, conn = connect(inv)
+    b_node = inv.find_child(inv.find_child(ROOT, "cda"), "b")
+    values = meta_values(api, conn, CURRENT, b_node)
+    assert values["spz_shape"] == (7, "[3]")
+    assert values["FILLVAL"] == (6, "[-1e+31,0]")
+    assert values["d"] == (8, '{"a":1}')
+    api.disconnect(conn)
+
+
+def test_a_version_reported_by_changes_can_be_pinned_even_if_the_log_moved_on():
+    """A Qt model pins each change's version while replaying them; a burst of writes in between must not lose it."""
+    inv = Inventory()
+    api, conn = connect(inv)
+    inv.attach("hapi", server_segment())
+    pinned = []
+    def on_change(ctx, change):
+        for i in range(5000):  # more than the log keeps
+            inv.attach(f"p{i % 2}", server_segment())
+        pinned.append(api.pin(conn, change.contents.version))
+    assert api.changes(conn, 0, CHANGE(on_change), None) == OK
+    assert pinned == [OK]
+    api.disconnect(conn)
+
+
+def test_changes_after_a_future_version_is_an_error():
+    inv = Inventory()
+    inv.attach("hapi", server_segment())
+    api, conn = connect(inv)
+    assert api.changes(conn, 10 ** 9, CHANGE(lambda ctx, c: None), None) == BAD_VERSION
+    api.disconnect(conn)
+
+
+def test_search_indexes_can_be_built_ahead():
+    inv = Inventory()
+    inv.attach("hapi", server_segment())
+    api, conn = connect(inv)
+    assert api.struct_size >= C.sizeof(Api)
+    assert api.prepare_search(conn, CURRENT) == OK
+    assert api.prepare_search(conn, 12345) == BAD_VERSION
+    assert api.prepare_search(999999, CURRENT) == BAD_CONNECTION
+    api.disconnect(conn)
+
+
+def _run_alone(body: str):
+    """In a child process, so a deadlock fails the test instead of hanging the suite."""
+    code = "import sys; sys.path.insert(0, %r)\nfrom test_capi_db import *\n" % os.path.dirname(__file__)
+    return subprocess.run([sys.executable, "-c", code + textwrap.dedent(body)], capture_output=True, text=True,
+                          timeout=60)
+
+
+def test_a_notified_consumer_may_call_back_into_the_inventory():
+    """The callback runs on speasy's writer thread: unsubscribing, or a nested write, must not deadlock it."""
+    result = _run_alone("""
+        inv = Inventory()
+        api, conn = connect(inv)
+        token, calls = U64(), []
+        def notified(ctx):
+            calls.append(1)
+            inv.attach("nested", server_segment())  # a write from inside a notification
+            assert api.unsubscribe(conn, token.value) == OK
+        callback = NOTIFY(notified)
+        assert api.subscribe(conn, callback, None, C.byref(token)) == OK
+        inv.attach("hapi", server_segment())
+        inv.attach("hapi", server_segment())
+        assert calls == [1], calls
+        api.disconnect(conn)
+        print("no deadlock")
+    """)
+    assert "no deadlock" in result.stdout, result.stderr
+
+
+def test_subscribing_while_disconnecting_leaves_no_subscription_behind():
+    """A subscription recorded in the inventory but not in its connection would be called after the consumer is gone."""
+    result = _run_alone("""
+        import threading
+        inv = Inventory()
+        calls = []
+        callback = NOTIFY(lambda ctx: calls.append(1))
+        for _ in range(3000):
+            api, conn = connect(inv)
+            token = U64()
+            t = threading.Thread(target=api.disconnect, args=(conn,))
+            t.start()
+            api.subscribe(conn, callback, None, C.byref(token))
+            t.join()
+        inv.attach("hapi", server_segment())
+        print("leftover", len(calls))
+    """)
+    assert "leftover 0" in result.stdout, result.stdout + result.stderr
