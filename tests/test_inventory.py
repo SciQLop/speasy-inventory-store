@@ -230,3 +230,25 @@ def test_many_lazy_loads_keep_memory_flat():
     for host, dataset in zip(hosts, datasets):
         inv.fill(host, dataset)
     assert _rss_mb() - before < 60
+
+
+def test_opaque_values_live_as_long_as_the_inventory_holds_their_segment():
+    import gc
+    import weakref
+
+    class Odd:
+        pass
+
+    odd = Odd()
+    s = NativeStore()
+    s.add(None, "", "p", "SpeasyIndex", "p", "p", {"odd": odd})
+    s.finish()
+    alive = weakref.ref(odd)
+    inv = Inventory()
+    inv.attach("p", s)
+    del s, odd
+    gc.collect()
+    assert alive() is not None  # the segment is still mounted
+    del inv  # old versions in the change log keep a detached segment readable: the inventory itself must go
+    gc.collect()
+    assert alive() is None

@@ -168,12 +168,11 @@ impl<'py, 'a> Out<'py, 'a> {
 #[pyclass(name = "NativeStore", module = "inventory_store")]
 struct PyStore {
     shared: Arc<inventory::Shared>,
-    opaque: Vec<Py<PyAny>>,
 }
 
 impl PyStore {
     fn of(store: Store) -> PyStore {
-        PyStore { shared: Arc::new(inventory::Shared::new(store)), opaque: Vec::new() }
+        PyStore { shared: Arc::new(inventory::Shared::new(store)) }
     }
 
     fn st(&self) -> &Store {
@@ -192,7 +191,7 @@ impl PyStore {
     fn ingest(&mut self) -> PyResult<Ingest<'_>> {
         let shared = Arc::get_mut(&mut self.shared)
             .ok_or_else(|| PyValueError::new_err("this store is shared through its C API, it can't change anymore"))?;
-        Ok(Ingest { store: &mut shared.store, opaque: &mut self.opaque })
+        Ok(Ingest { store: &mut shared.store, opaque: &mut shared.opaque })
     }
 }
 
@@ -265,7 +264,7 @@ impl PyStore {
     }
 
     fn meta<'py>(&self, py: Python<'py>, i: u32) -> PyResult<Bound<'py, PyDict>> {
-        let mut out = Out::new(py, self.st(), &self.opaque, false);
+        let mut out = Out::new(py, self.st(), &self.shared.opaque, false);
         let d = PyDict::new(py);
         for (k, v) in self.st().meta(self.check(i)?) {
             d.set_item(k, out.meta(v)?)?;
@@ -274,7 +273,7 @@ impl PyStore {
     }
 
     fn get<'py>(&self, py: Python<'py>, i: u32, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let mut out = Out::new(py, self.st(), &self.opaque, false);
+        let mut out = Out::new(py, self.st(), &self.shared.opaque, false);
         self.st().get(self.check(i)?, key).map(|m| out.meta(m)).transpose()
     }
 
@@ -288,7 +287,7 @@ impl PyStore {
         if let Some(c) = self.st().find_child(i, key) {
             return Ok(Some((true, c.into_pyobject(py)?.into_any())));
         }
-        let mut out = Out::new(py, self.st(), &self.opaque, false);
+        let mut out = Out::new(py, self.st(), &self.shared.opaque, false);
         self.st().get(i, key).map(|m| Ok((false, out.meta(m)?))).transpose()
     }
 
@@ -317,7 +316,7 @@ impl PyStore {
     fn to_legacy<'py>(&self, py: Python<'py>, types: &Bound<'py, PyDict>, default: &Bound<'py, PyAny>, row: u32)
         -> PyResult<Bound<'py, PyAny>> {
         let row = self.check(row)?;
-        Out::new(py, self.st(), &self.opaque, true).legacy(row, types, default)
+        Out::new(py, self.st(), &self.shared.opaque, true).legacy(row, types, default)
     }
 
     fn heap_bytes(&self) -> usize {

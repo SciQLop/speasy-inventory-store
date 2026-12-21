@@ -23,12 +23,15 @@ pub struct Shared {
     pub store: Store,
     pub search: OnceLock<SearchIndex>,
     pub generation: u64,
+    /// The Python objects behind the store's opaque values: they live as long as the segment, not as long as the
+    /// Python object that built it.
+    pub opaque: Vec<pyo3::Py<pyo3::PyAny>>,
 }
 
 impl Shared {
     pub fn new(store: Store) -> Shared {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Shared { store, search: OnceLock::new(), generation: NEXT.fetch_add(1, Ordering::Relaxed) }
+        Shared { store, search: OnceLock::new(), generation: NEXT.fetch_add(1, Ordering::Relaxed), opaque: Vec::new() }
     }
 }
 
