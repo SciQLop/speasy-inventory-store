@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::sync::Arc;
-use store::{Meta, NodeFields, OTHER, Store, Val, NONE};
+use store::{MAX_VALUE_DEPTH, Meta, NodeFields, OTHER, Store, Val, NONE};
 
 /// Python values into the store: exact types only, anything else is kept as the object itself (opaque).
 struct Ingest<'a> {
@@ -20,7 +20,10 @@ struct Ingest<'a> {
 }
 
 impl Ingest<'_> {
-    fn val(&mut self, v: &Bound<PyAny>) -> PyResult<Val> {
+    fn val(&mut self, v: &Bound<PyAny>, depth: usize) -> PyResult<Val> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(PyValueError::new_err("a metadata value is nested too deep"));
+        }
         Ok(if v.is_exact_instance_of::<PyString>() {
             Val::Str(self.store.s.intern(v.cast::<PyString>()?.to_str()?))
         } else if v.is_none() {
@@ -32,34 +35,41 @@ impl Ingest<'_> {
         } else if let Some(i) = v.is_exact_instance_of::<PyInt>().then(|| v.extract::<i64>().ok()).flatten() {
             Val::Int(i)
         } else if v.is_exact_instance_of::<PyList>() {
-            Val::List(self.items(v)?)
+            Val::List(self.items(v, depth)?)
         } else if v.is_exact_instance_of::<PyTuple>() {
-            Val::Tuple(self.items(v)?)
+            Val::Tuple(self.items(v, depth)?)
         } else if let Some(d) = v.cast::<PyDict>().ok().filter(|d| is_plain_dict(d)) {
             let entries: PyResult<Vec<_>> = d
                 .iter()
-                .map(|(k, x)| Ok((self.store.s.intern(k.cast::<PyString>()?.to_str()?), self.val(&x)?)))
+                .map(|(k, x)| Ok((self.store.s.intern(k.cast::<PyString>()?.to_str()?), self.val(&x, depth + 1)?)))
                 .collect();
             Val::Dict(entries?)
         } else {
+            let text = v.str()?.to_string(); // may fail: the object and its text are added together, or not at all
             self.opaque.push(v.clone().unbind());
-            self.store.opaque(&v.str()?.to_string())
+            self.store.opaque(&text)
         })
     }
 
-    fn items(&mut self, v: &Bound<PyAny>) -> PyResult<Vec<Val>> {
-        v.try_iter()?.map(|x| self.val(&x?)).collect()
+    fn items(&mut self, v: &Bound<PyAny>, depth: usize) -> PyResult<Vec<Val>> {
+        v.try_iter()?.map(|x| self.val(&x?, depth + 1)).collect()
     }
 
     fn meta(&mut self, i: u32, key: &str, v: &Bound<PyAny>) -> PyResult<()> {
-        let value = self.val(v)?;
+        let value = self.val(v, 0)?;
         self.store.push_meta(i, key, value);
         Ok(())
+    }
+
+    fn check_depth(&self, parent: u32) -> PyResult<()> {
+        let fits = parent == NONE || self.store.takes_children(parent);
+        if fits { Ok(()) } else { Err(PyValueError::new_err("the tree is too deep")) }
     }
 
     fn node(&mut self, parent: u32, key: &str, node: &Bound<PyDict>) -> PyResult<()> {
         let [name, kind, provider, uid] =
             ["__spz_name__", "__spz_type__", "__spz_provider__", "__spz_uid__"].map(|k| str_field(node, k));
+        self.check_depth(parent)?;
         let fields = NodeFields { key, name: &name?, kind: &kind?, provider: &provider?, uid: &uid? };
         let id = self.store.start_node(parent, fields);
         let mut children = Vec::new();
@@ -257,9 +267,15 @@ impl PyStore {
             None => {}
         }
         let mut ingest = self.ingest()?;
-        let id = ingest.store.start_node(parent.unwrap_or(NONE), NodeFields { key, name, kind, provider, uid });
-        for (k, v) in meta.into_iter().flat_map(|m| m.iter()) {
-            ingest.meta(id, &k.str()?.to_string(), &v)?;
+        let parent = parent.unwrap_or(NONE);
+        ingest.check_depth(parent)?;
+        // all that can fail comes first: a failed call must not have replaced a child
+        let meta: Vec<(String, Val)> = meta.into_iter().flat_map(|m| m.iter())
+            .map(|(k, v)| Ok((k.str()?.to_string(), ingest.val(&v, 0)?)))
+            .collect::<PyResult<_>>()?;
+        let id = ingest.store.start_node(parent, NodeFields { key, name, kind, provider, uid });
+        for (k, v) in meta {
+            ingest.store.push_meta(id, &k, v);
         }
         Ok(id)
     }
@@ -268,7 +284,7 @@ impl PyStore {
     fn set_meta(&mut self, i: u32, key: &str, value: &Bound<PyAny>) -> PyResult<()> {
         let i = self.check(i)?;
         let mut ingest = self.ingest()?;
-        let value = ingest.val(value)?;
+        let value = ingest.val(value, 0)?;
         ingest.store.set_meta(i, key, value);
         Ok(())
     }
@@ -368,6 +384,9 @@ impl PyStore {
     }
 
     fn to_json(&self) -> PyResult<String> {
+        if self.st().len() == 0 {
+            return Err(PyValueError::new_err("the store is empty"));
+        }
         serde_json::to_string(&NodeRef { store: self.st(), id: 0 })
             .map(json::unquote_nonfinite)
             .map_err(|e| PyValueError::new_err(e.to_string()))
@@ -451,8 +470,8 @@ impl PyInventory {
     }
 
     /// Attaches `store` under the root as `key`, replacing what was there. Returns its segment.
-    fn attach(&self, key: &str, store: PyRef<'_, PyStore>) -> u32 {
-        self.inner.attach(key, store.shared.clone())
+    fn attach(&self, key: &str, store: PyRef<'_, PyStore>) -> PyResult<u32> {
+        self.inner.attach(key, store.shared.clone()).map_err(|e| mount_error(e, key))
     }
 
     fn detach(&self, key: &str) -> bool {

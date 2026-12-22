@@ -1,5 +1,8 @@
 """A store can be read and changed until finish(), like the Python tree speasy's providers build."""
+import datetime
+import json
 import random
+import threading
 
 import pytest
 from speasy_inventory_store import Inventory, NativeStore
@@ -149,7 +152,7 @@ def test_saving_drops_what_edits_left_behind():
         store.set_meta(folder, "desc", f"text {i}")
     store.remove(folder, "temp")
     store.set_meta(folder, "desc", "folder")
-    assert len(store.to_bytes()) == len(before)
+    assert store.to_bytes() == before
 
 
 def test_a_finished_store_refuses_changes():
@@ -176,6 +179,107 @@ def test_wrong_calls_are_refused():
                 change()
     with pytest.raises(IndexError):
         add(NativeStore(), 0, "no root yet")
+
+
+class Unprintable:
+    def __str__(self):
+        raise RuntimeError("no text")
+
+
+def test_a_failed_call_changes_nothing():
+    store, folder, (a, *_) = small()
+    before = as_dict(store)
+    for change in (lambda: add(store, folder, "a", LEAF, {"ok": 1, "bad": Unprintable()}),
+                   lambda: add(store, folder, "new", LEAF, {"bad": Unprintable()}),
+                   lambda: store.set_meta(a, "x", [Unprintable()])):
+        with pytest.raises(RuntimeError, match="no text"):
+            change()
+        assert as_dict(store) == before
+
+
+def test_python_objects_are_not_mixed_up_after_a_failure():
+    store, _, (a, *_) = small()
+    with pytest.raises(RuntimeError):
+        store.set_meta(a, "bad", Unprintable())
+    when = datetime.datetime(2026, 1, 1)
+    store.set_meta(a, "when", when)
+    assert store.get(a, "when") is when
+
+
+def test_metadata_keys_that_read_the_same_are_one_key():
+    store, folder, _ = small()
+    row = add(store, folder, "d", LEAF, {1: "a", "1": "b"})
+    assert store.get(row, "1") == "b" and store.meta(row) == {"1": "b"}
+
+
+def test_too_deep_a_value_is_refused():
+    store, _, (a, *_) = small()
+    endless = []
+    endless.append(endless)
+    with pytest.raises(ValueError, match="nested"):
+        store.set_meta(a, "x", endless)
+    value = 1
+    for _ in range(64):
+        value = [value]
+    store.set_meta(a, "x", value)
+    assert NativeStore.from_bytes(store.to_bytes()).meta(a)["x"] == value
+    with pytest.raises(ValueError, match="nested"):
+        store.set_meta(a, "x", [value])
+
+
+def deepest():
+    store, row, levels = NativeStore(), None, 0
+    with pytest.raises(ValueError, match="too deep"):
+        while levels < 100_000:
+            row = add(store, row, "k", LEAF)
+            levels += 1
+    return store, levels
+
+
+def test_the_depth_of_a_tree_is_limited():
+    assert 50 < deepest()[1] < 1000
+    tree = {"__spz_type__": FOLDER}
+    for _ in range(20_000):
+        tree = {"__spz_type__": FOLDER, "k": tree}
+    with pytest.raises(ValueError, match="too deep"):
+        NativeStore.from_dict(tree)
+
+
+def test_the_deepest_tree_is_read_with_a_small_stack():
+    """macOS gives 512 kB to threads."""
+    class Index:
+        pass
+    done = []
+
+    def read():
+        store, _ = deepest()
+        store.finish()
+        store.build_search()
+        store.to_legacy({}, Index)
+        again = NativeStore.from_bytes(store.to_bytes())
+        done.append(NativeStore.from_dict(json.loads(again.to_json())).to_json() == store.to_json())
+    old = threading.stack_size(512 * 1024)
+    try:
+        thread = threading.Thread(target=read)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(old)
+    assert done == [True]
+
+
+def test_an_empty_store_has_no_json():
+    for store in (NativeStore(), NativeStore()):
+        with pytest.raises(ValueError, match="empty"):
+            store.to_json()
+
+
+def test_only_finished_stores_can_be_attached():
+    inventory = Inventory()
+    for store in (small()[0], NativeStore()):
+        with pytest.raises(ValueError, match=r"finish\(\)"):
+            inventory.attach("p", store)
+    assert inventory.children(0) == [] and inventory.seq == Inventory().seq
 
 
 class Node:

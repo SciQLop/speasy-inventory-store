@@ -434,14 +434,17 @@ impl Inventory {
     }
 
     /// Attaches a provider's tree under the root as `key`, replacing the one there (removed, then inserted in place).
-    pub fn attach(&self, key: &str, shared: Arc<Shared>) -> u32 {
+    pub fn attach(&self, key: &str, shared: Arc<Shared>) -> Result<u32, MountError> {
+        if !shared.store.is_ready() {
+            return Err(MountError::NotFinished);
+        }
         let seg = segment_of(&shared);
         self.change(|snap, log| {
             let position = snap.find_child(ROOT, key).and_then(|old| snap.take_out(log, old));
             snap.insert(log, shared, ROOT, key, Origin::Attached, position);
             snap.place_missing(log);
         });
-        seg
+        Ok(seg)
     }
 
     pub fn detach(&self, key: &str) -> bool {

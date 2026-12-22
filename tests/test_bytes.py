@@ -67,14 +67,6 @@ def test_an_empty_store_cannot_be_saved():
         NativeStore().to_bytes()
 
 
-def test_too_deep_a_value_cannot_be_saved():
-    value = []
-    for _ in range(500):
-        value = [value]
-    with pytest.raises(ValueError, match="nested"):
-        build({"x": value}).to_bytes()
-
-
 def test_another_format_or_version_is_refused():
     data = build().to_bytes()
     with pytest.raises(ValueError, match="not a saved"):
@@ -82,6 +74,58 @@ def test_another_format_or_version_is_refused():
     version, = struct.unpack_from("<I", data, 8)
     with pytest.raises(ValueError, match="version"):
         NativeStore.from_bytes(data[:8] + struct.pack("<I", version + 1) + data[12:])
+
+
+def layout(data):
+    """The strings, then the columns: parent, key, name, kind, provider, uid, meta_start, meta; and what follows."""
+    def column(at):
+        n, = struct.unpack_from("<I", data, at)
+        return list(struct.unpack_from(f"<{n}I", data, at + 4)), at + 4 + 4 * n
+    lengths, at = column(12)
+    text, at = data[at:at + sum(lengths)], at + sum(lengths)
+    columns = []
+    for _ in range(8):
+        values, at = column(at)
+        columns.append(values)
+    return data[:12], lengths, text, columns, data[at:]
+
+
+def packed(head, lengths, text, columns, tail):
+    def column(values):
+        return struct.pack(f"<{len(values) + 1}I", len(values), *values)
+    return head + column(lengths) + text + b"".join(map(column, columns)) + tail
+
+
+C_PARENT, C_KEY, C_UID, C_META_START, C_META = 0, 1, 5, 6, 7
+
+
+@pytest.mark.parametrize("damage", [
+    lambda c: c[C_PARENT].__setitem__(2, 2),  # its own parent
+    lambda c: c[C_PARENT].__setitem__(2, 0xFFFFFFFF),  # a second root
+    lambda c: c[C_KEY].__setitem__(3, c[C_KEY][1]),  # two children under one key
+    lambda c: c[C_META].__setitem__(4, c[C_META][2]),  # the same metadata key twice
+    lambda c: c[C_META].__setitem__(0, c[C_KEY][2]),  # one key for a metadata value and a child
+    lambda c: c[C_META].append(0),  # half a metadata entry
+    lambda c: c[C_META_START].__setitem__(1, c[C_META_START][-1] + 1),
+    lambda c: c[C_META_START].__setitem__(-1, c[C_META_START][-1] - 1),
+    lambda c: c[C_UID].__setitem__(0, 10_000),
+    lambda c: c[C_UID].pop(),
+], ids=range(10))
+@pytest.mark.parametrize("finish", [True, False])
+def test_an_inconsistent_store_is_refused(damage, finish):
+    parts = layout(build().to_bytes())
+    assert packed(*parts) == build().to_bytes()
+    damage(parts[3])
+    with pytest.raises(ValueError, match="damaged"):
+        NativeStore.from_bytes(packed(*parts), finish=finish)
+
+
+def test_a_saved_tree_too_deep_to_be_read_is_refused():
+    n = 20_000
+    columns = [[0xFFFFFFFF, *range(n - 1)], *[[0] * n] * 5, [0] * (n + 1), []]
+    data = packed(build().to_bytes()[:12], [1], b"k", columns, struct.pack("<I", 0))
+    with pytest.raises(ValueError, match="damaged"):
+        NativeStore.from_bytes(data)
 
 
 def test_truncated_data_is_refused():

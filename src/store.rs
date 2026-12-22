@@ -8,6 +8,10 @@ use hashbrown::HashMap;
 pub const NONE: u32 = u32::MAX;
 /// A metadata value with this bit set indexes `others`, else it is a string id: 87% of the values are strings.
 pub const OTHER: u32 = 1 << 31;
+/// Exports, legacy trees and values are read by recursion, also in threads with small stacks (512 kB on macOS). Real
+/// trees have about 10 levels.
+pub const MAX_TREE_DEPTH: usize = 128;
+pub const MAX_VALUE_DEPTH: usize = 64;
 
 /// Every type speasy's providers put in metadata, kept apart so each comes back as it went in.
 /// Strings anywhere, nested ones included, are interned ids.

@@ -2,12 +2,11 @@
 //! non-string values. Nodes are written depth first, so the order of the rows gives the order of the children; removed
 //! nodes and replaced values are left out. Loading rebuilds the children and uid indexes.
 //! Readers index the columns without checks, the C ones included: `from_bytes` checks every id, or refuses.
-use super::{NONE, OTHER, Store, Val};
+use super::{MAX_TREE_DEPTH, MAX_VALUE_DEPTH, NONE, OTHER, Store, Val};
 
 const MAGIC: &[u8; 8] = b"SPZSTORE";
 /// To increase with any change of the format: older data is then refused, and the caller rebuilds the store.
 const VERSION: u32 = 1;
-const MAX_DEPTH: usize = 64;
 
 const STR: u8 = 0;
 const INT: u8 = 1;
@@ -55,7 +54,7 @@ impl Strings {
     }
 
     fn put_val(&mut self, out: &mut Vec<u8>, v: &Val, depth: usize) -> Res<()> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_VALUE_DEPTH {
             return Err("a metadata value is nested too deep to be saved");
         }
         match v {
@@ -136,7 +135,7 @@ impl<'a> Reader<'a> {
     }
 
     fn val(&mut self, depth: usize) -> Res<Val> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_VALUE_DEPTH {
             return Err(DAMAGED);
         }
         Ok(match self.take(1)?[0] {
@@ -239,8 +238,11 @@ impl Store {
             *column = r.string_ids(n)?;
         }
         store.meta_start = r.column()?;
-        store.meta = r.column()?.as_chunks().0.iter().map(|&[k, v]| (k, v)).collect();
-        if store.meta_start.len() != n + 1
+        let entries = r.column()?;
+        let (entries, half) = entries.as_chunks();
+        store.meta = entries.iter().map(|&[k, v]| (k, v)).collect();
+        if !half.is_empty()
+            || store.meta_start.len() != n + 1
             || store.meta_start[0] != 0
             || store.meta_start[n] as usize != store.meta.len()
             || !store.meta_start.is_sorted()
@@ -255,6 +257,22 @@ impl Store {
             return Err(DAMAGED);
         }
         if finish { store.pack_children() } else { store.reopen() }
-        Ok(store)
+        if store.is_too_deep() || !store.has_unique_keys() { Err(DAMAGED) } else { Ok(store) }
+    }
+
+    fn is_too_deep(&self) -> bool {
+        let mut depth = vec![1; self.len()];
+        (1..self.len()).for_each(|i| depth[i] = depth[self.parent[i] as usize] + 1);
+        depth.into_iter().any(|d| d > MAX_TREE_DEPTH)
+    }
+
+    /// Metadata and children of a node share their keys: each names one thing.
+    fn has_unique_keys(&self) -> bool {
+        let mut seen_in = vec![NONE; self.s.len()];
+        (0..self.len() as u32).all(|i| {
+            let metadata = self.raw_meta(i).iter().map(|&(k, _)| k);
+            let children = self.children(i).iter().map(|&c| self.key[c as usize]);
+            metadata.chain(children).all(|k| std::mem::replace(&mut seen_in[k as usize], i) != i)
+        })
     }
 }

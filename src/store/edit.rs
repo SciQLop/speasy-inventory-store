@@ -1,6 +1,6 @@
 //! Building a store: until finish(), each node has its own lists, that can be read and changed. Rows never move: those
 //! of removed nodes stay as holes, and values that were replaced stay in memory. Saving drops both.
-use super::{NONE, NodeFields, OTHER, Store, Val};
+use super::{MAX_TREE_DEPTH, NONE, NodeFields, OTHER, Store, Val};
 use hashbrown::HashMap;
 
 #[derive(Default)]
@@ -51,15 +51,20 @@ impl Store {
         }
     }
 
-    /// Appends metadata to a new node: the caller knows that the key isn't there yet.
-    pub fn push_meta(&mut self, i: u32, key: &str, value: Val) {
-        let entry = (self.s.intern(key), self.encode(value));
-        self.edit.meta[i as usize].push(entry);
+    /// Whether a node may have children.
+    pub fn takes_children(&self, i: u32) -> bool {
+        std::iter::successors(Some(i), |&p| self.parent(p)).take(MAX_TREE_DEPTH).count() < MAX_TREE_DEPTH
     }
 
     pub fn set_meta(&mut self, i: u32, key: &str, value: Val) {
-        let (k, v) = (self.s.intern(key), self.encode(value));
+        let k = self.s.intern(key);
         self.drop_child(i, k);
+        self.push_meta(i, key, value);
+    }
+
+    /// set_meta() for a node without children.
+    pub fn push_meta(&mut self, i: u32, key: &str, value: Val) {
+        let (k, v) = (self.s.intern(key), self.encode(value));
         let meta = &mut self.edit.meta[i as usize];
         match meta.iter_mut().find(|(kk, _)| *kk == k) {
             Some(entry) => entry.1 = v,
