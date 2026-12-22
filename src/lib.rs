@@ -9,7 +9,7 @@ mod store;
 use json::{NodeRef, SPZ_KEYS};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::sync::Arc;
 use store::{Meta, NodeFields, OTHER, Store, Val, NONE};
 
@@ -216,6 +216,20 @@ impl PyStore {
         ingest.node(NONE, "", root)?;
         ingest.store.finish();
         Ok(store)
+    }
+
+    /// The store to_bytes() saved. ValueError if the data is damaged or in another version of the format: build the
+    /// store again then.
+    #[staticmethod]
+    fn from_bytes(py: Python, data: &[u8]) -> PyResult<Self> {
+        py.detach(|| Store::from_bytes(data)).map(PyStore::of).map_err(PyValueError::new_err)
+    }
+
+    /// The whole store, for a cache: from_bytes() loads it faster than building it again. ValueError if a metadata
+    /// value is a Python object the store only refers to (datetime, numpy scalar...).
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let data = py.detach(|| self.st().to_bytes()).map_err(PyValueError::new_err)?;
+        Ok(PyBytes::new(py, &data))
     }
 
     /// Builder API: one call per node, parents before children; call finish() at the end.

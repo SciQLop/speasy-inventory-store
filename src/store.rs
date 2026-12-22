@@ -1,4 +1,6 @@
 //! The inventory as columns: one row per node, metadata as (key, value) runs, children as CSR.
+mod bytes;
+
 use crate::interner::Interner;
 use hashbrown::HashMap;
 
