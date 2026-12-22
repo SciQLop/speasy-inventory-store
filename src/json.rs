@@ -98,7 +98,7 @@ fn load(store: &mut Store, parent: u32, key: &str, node: &Map<String, Value>) {
             Some(child) => children.push((k, child)),
             None => {
                 let value = to_val(store, v);
-                store.push_meta(k, value);
+                store.push_meta(id, k, value);
             }
         }
     }

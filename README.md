@@ -9,6 +9,8 @@ A native store for [speasy](https://github.com/SciQLop/speasy)'s inventory, writ
   it row by row.
 - **Takes products added one by one** at any path (`add`, `remove`): virtual products, scenes, plugin nodes. They survive
   a provider's refresh.
+- **Editable while it is built:** until `finish()`, nodes and metadata can be read, changed and removed like nested dicts,
+  and row numbers never move. Finished stores are read-only.
 - **Saved and loaded as bytes** (`to_bytes`, `from_bytes`), for a cache: 97k nodes load in about 40 ms. Damaged data, or
   another version of the format, gives a `ValueError`.
 - **Readable from C/C++ without the GIL**, through a database-like C interface: one connection number, pinned

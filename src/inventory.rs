@@ -111,7 +111,7 @@ impl Snapshot {
             return self.mounts.get(seg).map(|m| (m.as_ref(), 0));
         }
         let (seg, row) = split(id);
-        self.mounts.get(&seg).filter(|m| (row as usize) < m.store().len()).map(|m| (m.as_ref(), row))
+        self.mounts.get(&seg).filter(|m| m.store().is_live(row)).map(|m| (m.as_ref(), row))
     }
 
     pub fn at(&self, id: NodeId) -> Option<(&Store, u32)> {
@@ -152,7 +152,7 @@ impl Snapshot {
             return None;
         }
         let (seg, row) = split(id);
-        let m = self.mounts.get(&seg)?;
+        let m = self.mounts.get(&seg).filter(|m| m.store().is_live(row))?;
         let filling = m.origin == Origin::Filling;
         match m.store().parent(row) {
             None if filling => self.parent(m.host),
@@ -172,8 +172,7 @@ impl Snapshot {
             let position = self.adds.get(&parent)?.iter().position(|&s| s == seg)?;
             return Some(self.own_count(parent) + position as u32);
         }
-        let (m, prow) = self.resolve(parent)?;
-        m.store().children(prow).binary_search(&row).ok().map(|i| i as u32)
+        self.mounts.get(&seg).filter(|_| row != 0).map(|m| m.store().place(row))
     }
 
     pub fn find_child(&self, id: NodeId, key: &str) -> Option<NodeId> {

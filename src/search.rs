@@ -165,7 +165,7 @@ fn leaf_terms(st: &Store, row: u32, place: &Place, hasher: &DefaultHashBuilder) 
 
 impl SearchIndex {
     pub fn build(st: &Store, leaf_kinds: &[&str], place: Place) -> SearchIndex {
-        let leaves: Vec<u32> = (0..st.len() as u32).filter(|&r| leaf_kinds.contains(&st.kind(r))).collect();
+        let leaves: Vec<u32> = (0..st.len() as u32).filter(|&r| st.is_live(r) && leaf_kinds.contains(&st.kind(r))).collect();
         let hasher = DefaultHashBuilder::default();
         let mut terms: HashMap<u64, u32> = HashMap::with_capacity(leaves.len() * 4);
         let mut df: Vec<u32> = Vec::with_capacity(leaves.len() * 4);

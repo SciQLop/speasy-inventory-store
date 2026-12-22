@@ -437,7 +437,7 @@ extern "C" fn text(conn: Conn, version: u64, id: NodeId, which: u32, sink: Optio
             TEXT_UID => send_text(sink, ctx, st.uid(row)),
             TEXT_TOOLTIP => {
                 let mut html = format!("<h3>{}</h3>", escape_html(&s.display(id)));
-                for (k, v) in st.raw_meta(row) {
+                for &(k, v) in st.raw_meta(row) {
                     html += &format!("<br/><b>{}:</b> {}", escape_html(st.s.str(k)), escape_html(&meta_text(st, v)));
                 }
                 send_text(sink, ctx, &html);
@@ -455,7 +455,7 @@ extern "C" fn meta(conn: Conn, version: u64, id: NodeId, key: *const c_char, len
         let s = snapshot(conn, version)?;
         let (st, row) = s.at(id).ok_or(NOT_FOUND)?;
         let k = st.s.get(input(key, len)?).ok_or(NOT_FOUND)?;
-        let (_, v) = st.raw_meta(row).find(|(kk, _)| *kk == k).ok_or(NOT_FOUND)?;
+        let &(_, v) = st.raw_meta(row).iter().find(|(kk, _)| *kk == k).ok_or(NOT_FOUND)?;
         with_value(st, v, |value| sink(ctx, key, len, value));
         Ok(())
     })
@@ -466,7 +466,7 @@ extern "C" fn meta_all(conn: Conn, version: u64, id: NodeId, sink: Option<MetaSi
         let sink = sink.ok_or(BAD_ARGUMENT)?;
         let s = snapshot(conn, version)?;
         let (st, row) = s.at(id).ok_or(NOT_FOUND)?;
-        for (k, v) in st.raw_meta(row) {
+        for &(k, v) in st.raw_meta(row) {
             let key = st.s.str(k);
             with_value(st, v, |value| sink(ctx, key.as_ptr() as *const c_char, key.len(), value));
         }

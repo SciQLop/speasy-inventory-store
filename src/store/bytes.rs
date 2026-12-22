@@ -1,5 +1,6 @@
-//! A finished store as bytes, for speasy's cache. Little-endian: magic, version, the string table, the columns, then
-//! the non-string values. The children and uid indexes are rebuilt when loading.
+//! A store as bytes, for speasy's cache. Little-endian: magic, version, the string table, the columns, then the
+//! non-string values. Nodes are written depth first, so the order of the rows gives the order of the children; removed
+//! nodes and replaced values are left out. Loading rebuilds the children and uid indexes.
 //! Readers index the columns without checks, the C ones included: `from_bytes` checks every id, or refuses.
 use super::{NONE, OTHER, Store, Val};
 
@@ -31,44 +32,61 @@ fn put_column(out: &mut Vec<u8>, column: &[u32]) {
     out.extend(column.iter().flat_map(|v| v.to_le_bytes()));
 }
 
-fn put_items(out: &mut Vec<u8>, tag: u8, items: &[Val], depth: usize) -> Res<()> {
-    out.push(tag);
-    put_u32(out, items.len());
-    items.iter().try_for_each(|x| put_val(out, x, depth + 1))
+/// Numbers the strings in the order they are met, so that unused ones are not saved.
+struct Strings {
+    new: Vec<u32>,
+    used: Vec<u32>,
 }
 
-fn put_val(out: &mut Vec<u8>, v: &Val, depth: usize) -> Res<()> {
-    if depth > MAX_DEPTH {
-        return Err("a metadata value is nested too deep to be saved");
+impl Strings {
+    fn id(&mut self, old: u32) -> u32 {
+        let new = &mut self.new[old as usize];
+        if *new == NONE {
+            *new = self.used.len() as u32;
+            self.used.push(old);
+        }
+        *new
     }
-    match v {
-        Val::Str(id) => {
-            out.push(STR);
-            put_u32(out, *id as usize);
+
+    fn put_items(&mut self, out: &mut Vec<u8>, tag: u8, items: &[Val], depth: usize) -> Res<()> {
+        out.push(tag);
+        put_u32(out, items.len());
+        items.iter().try_for_each(|x| self.put_val(out, x, depth + 1))
+    }
+
+    fn put_val(&mut self, out: &mut Vec<u8>, v: &Val, depth: usize) -> Res<()> {
+        if depth > MAX_DEPTH {
+            return Err("a metadata value is nested too deep to be saved");
         }
-        Val::Int(i) => {
-            out.push(INT);
-            out.extend_from_slice(&i.to_le_bytes());
-        }
-        Val::Float(f) => {
-            out.push(FLOAT);
-            out.extend_from_slice(&f.to_le_bytes());
-        }
-        Val::Bool(b) => out.push(if *b { TRUE } else { FALSE }),
-        Val::Null => out.push(NULL),
-        Val::List(items) => put_items(out, LIST, items, depth)?,
-        Val::Tuple(items) => put_items(out, TUPLE, items, depth)?,
-        Val::Dict(entries) => {
-            out.push(DICT);
-            put_u32(out, entries.len());
-            for (k, x) in entries {
-                put_u32(out, *k as usize);
-                put_val(out, x, depth + 1)?;
+        match v {
+            Val::Str(id) => {
+                out.push(STR);
+                put_u32(out, self.id(*id) as usize);
             }
+            Val::Int(i) => {
+                out.push(INT);
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+            Val::Float(f) => {
+                out.push(FLOAT);
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            Val::Bool(b) => out.push(if *b { TRUE } else { FALSE }),
+            Val::Null => out.push(NULL),
+            Val::List(items) => self.put_items(out, LIST, items, depth)?,
+            Val::Tuple(items) => self.put_items(out, TUPLE, items, depth)?,
+            Val::Dict(entries) => {
+                out.push(DICT);
+                put_u32(out, entries.len());
+                for (k, x) in entries {
+                    put_u32(out, self.id(*k) as usize);
+                    self.put_val(out, x, depth + 1)?;
+                }
+            }
+            Val::Opaque(_) => return Err("a metadata value is a Python object: this store can't be saved"),
         }
-        Val::Opaque(_) => return Err("a metadata value is a Python object: this store can't be saved"),
+        Ok(())
     }
-    Ok(())
 }
 
 struct Reader<'a> {
@@ -140,26 +158,57 @@ impl<'a> Reader<'a> {
 }
 
 impl Store {
-    pub fn to_bytes(&self) -> Res<Vec<u8>> {
-        if !self.is_ready() {
-            return Err("the store is empty or unfinished: build it and call finish() first");
+    /// Every node with the new row of its parent, depth first.
+    fn depth_first(&self) -> Vec<(u32, u32)> {
+        let mut order = Vec::with_capacity(self.len());
+        let mut left = vec![(0, NONE)];
+        while let Some((i, parent)) = left.pop() {
+            let row = order.len() as u32;
+            order.push((i, parent));
+            left.extend(self.children(i).iter().rev().map(|&c| (c, row)));
         }
+        order
+    }
+
+    pub fn to_bytes(&self) -> Res<Vec<u8>> {
+        if self.len() == 0 {
+            return Err("the store is empty");
+        }
+        let mut strings = Strings { new: vec![NONE; self.s.len()], used: Vec::new() };
+        let order = self.depth_first();
+        let mut columns: [Vec<u32>; 5] = std::array::from_fn(|_| Vec::with_capacity(order.len()));
+        let (mut meta_start, mut meta, mut others, mut others_count) = (vec![0], Vec::new(), Vec::new(), 0u32);
+        for &(i, _) in &order {
+            for (column, id) in columns.iter_mut().zip(self.raw(i)) {
+                column.push(strings.id(id));
+            }
+            for &(k, v) in self.raw_meta(i) {
+                meta.push(strings.id(k));
+                meta.push(if v & OTHER == 0 {
+                    strings.id(v)
+                } else {
+                    strings.put_val(&mut others, self.other(v), 0)?;
+                    others_count += 1;
+                    OTHER | (others_count - 1)
+                });
+            }
+            meta_start.push((meta.len() / 2) as u32);
+        }
+
+        let used = || strings.used.iter().map(|&id| self.s.str(id));
         let mut out = Vec::from(MAGIC);
         put_u32(&mut out, VERSION as usize);
-        let strings = || (0..self.s.len() as u32).map(|id| self.s.str(id));
-        put_column(&mut out, &strings().map(|s| s.len() as u32).collect::<Vec<_>>());
-        strings().for_each(|s| out.extend_from_slice(s.as_bytes()));
-        for column in [&self.name, &self.key, &self.kind, &self.provider, &self.uid, &self.parent, &self.meta_key,
-            &self.meta_val, &self.meta_start]
-        {
-            put_column(&mut out, column);
-        }
-        put_u32(&mut out, self.others.len());
-        self.others.iter().try_for_each(|v| put_val(&mut out, v, 0))?;
+        put_column(&mut out, &used().map(|s| s.len() as u32).collect::<Vec<_>>());
+        used().for_each(|s| out.extend_from_slice(s.as_bytes()));
+        put_column(&mut out, &order.iter().map(|&(_, parent)| parent).collect::<Vec<_>>());
+        columns.iter().chain([&meta_start, &meta]).for_each(|column| put_column(&mut out, column));
+        put_u32(&mut out, others_count as usize);
+        out.extend(others);
         Ok(out)
     }
 
-    pub fn from_bytes(data: &[u8]) -> Res<Store> {
+    /// Reads what to_bytes() wrote, as a finished store or one that can still change.
+    pub fn from_bytes(data: &[u8], finish: bool) -> Res<Store> {
         let mut r = Reader { left: data, strings: 0 };
         if r.take(MAGIC.len()).ok() != Some(MAGIC.as_slice()) {
             return Err("not a saved inventory store");
@@ -180,41 +229,32 @@ impl Store {
         }
         r.strings = lengths.len();
 
-        store.name = r.column()?;
-        let n = store.name.len();
-        if n == 0 || store.name.iter().any(|&id| id as usize >= r.strings) {
+        store.parent = r.column()?;
+        let n = store.parent.len();
+        // one root, and parents before their children: there can't be a cycle
+        if store.parent.first() != Some(&NONE) || (1..n).any(|i| store.parent[i] as usize >= i) {
             return Err(DAMAGED);
         }
-        for column in [&mut store.key, &mut store.kind, &mut store.provider, &mut store.uid] {
+        for column in [&mut store.key, &mut store.name, &mut store.kind, &mut store.provider, &mut store.uid] {
             *column = r.string_ids(n)?;
         }
-        store.parent = r.column()?;
-        // parents come before their children, so there can't be a cycle
-        if store.parent.len() != n || store.parent.iter().enumerate().any(|(i, &p)| p != NONE && p as usize >= i) {
-            return Err(DAMAGED);
-        }
-        store.meta_key = r.column()?;
-        store.meta_val = r.column()?;
         store.meta_start = r.column()?;
-        let m = store.meta_key.len();
-        if store.meta_val.len() != m
-            || store.meta_key.iter().any(|&id| id as usize >= r.strings)
-            || store.meta_start.len() != n + 1
+        store.meta = r.column()?.as_chunks().0.iter().map(|&[k, v]| (k, v)).collect();
+        if store.meta_start.len() != n + 1
             || store.meta_start[0] != 0
-            || store.meta_start[n] as usize != m
+            || store.meta_start[n] as usize != store.meta.len()
             || !store.meta_start.is_sorted()
         {
             return Err(DAMAGED);
         }
         store.others = (0..r.count()?).map(|_| r.val(0)).collect::<Res<_>>()?;
-        let known = |&v: &u32| {
+        let known = |v: u32| {
             if v & OTHER != 0 { ((v & !OTHER) as usize) < store.others.len() } else { (v as usize) < r.strings }
         };
-        if !store.meta_val.iter().all(known) || !r.left.is_empty() {
+        if !store.meta.iter().all(|&(k, v)| (k as usize) < r.strings && known(v)) || !r.left.is_empty() {
             return Err(DAMAGED);
         }
-        store.meta_start.pop(); // finish() adds it back
-        store.finish();
+        if finish { store.pack_children() } else { store.reopen() }
         Ok(store)
     }
 }

@@ -62,11 +62,9 @@ def test_python_objects_cannot_be_saved(value):
         build({"x": value}).to_bytes()
 
 
-def test_an_unfinished_store_cannot_be_saved():
-    store = NativeStore()
-    store.add(None, "", "root", "SpeasyIndex", "p", "root")
-    with pytest.raises(ValueError, match="finish"):
-        store.to_bytes()
+def test_an_empty_store_cannot_be_saved():
+    with pytest.raises(ValueError, match="empty"):
+        NativeStore().to_bytes()
 
 
 def test_too_deep_a_value_cannot_be_saved():

@@ -51,9 +51,9 @@ impl Ingest<'_> {
         v.try_iter()?.map(|x| self.val(&x?)).collect()
     }
 
-    fn meta(&mut self, key: &str, v: &Bound<PyAny>) -> PyResult<()> {
+    fn meta(&mut self, i: u32, key: &str, v: &Bound<PyAny>) -> PyResult<()> {
         let value = self.val(v)?;
-        self.store.push_meta(key, value);
+        self.store.push_meta(i, key, value);
         Ok(())
     }
 
@@ -70,7 +70,7 @@ impl Ingest<'_> {
             }
             match v.cast::<PyDict>() {
                 Ok(d) if d.contains("__spz_type__")? => children.push((k, d.clone())),
-                _ => self.meta(&k, &v)?,
+                _ => self.meta(id, &k, &v)?,
             }
         }
         for (k, child) in children {
@@ -151,7 +151,7 @@ impl<'py, 'a> Out<'py, 'a> {
         let cls = types.get_item(self.s(kind))?.unwrap_or_else(|| default.clone());
         let obj = cls.call_method1("__new__", (&cls,))?;
         let dict = obj.getattr("__dict__")?.cast_into::<PyDict>()?;
-        for (k, v) in st.raw_meta(i) {
+        for &(k, v) in st.raw_meta(i) {
             let value = if v & OTHER != 0 { self.val(st.other(v))? } else { self.s(v).into_any() };
             dict.set_item(self.s(k), value)?;
         }
@@ -180,17 +180,22 @@ impl PyStore {
     }
 
     fn check(&self, i: u32) -> PyResult<u32> {
-        if (i as usize) < self.st().len() { Ok(i) } else { Err(PyIndexError::new_err(i)) }
+        if self.st().is_live(i) { Ok(i) } else { Err(PyIndexError::new_err(format!("no node at row {i}"))) }
     }
 
     fn index(&self) -> PyResult<&search::SearchIndex> {
         self.shared.search.get().ok_or_else(|| PyValueError::new_err("call build_search() first"))
     }
 
-    /// Building needs the only reference: once handed to C through the capsule, the store is frozen.
+    fn finished(&self) -> PyResult<&Store> {
+        Some(self.st()).filter(|st| st.is_finished()).ok_or_else(|| PyValueError::new_err("call finish() first"))
+    }
+
+    /// To change the store, before finish(): only finished ones are shared.
     fn ingest(&mut self) -> PyResult<Ingest<'_>> {
         let shared = Arc::get_mut(&mut self.shared)
-            .ok_or_else(|| PyValueError::new_err("this store is shared through its C API, it can't change anymore"))?;
+            .filter(|shared| !shared.store.is_finished())
+            .ok_or_else(|| PyValueError::new_err("this store is finished: it can't change anymore"))?;
         Ok(Ingest { store: &mut shared.store, opaque: &mut shared.opaque })
     }
 }
@@ -209,41 +214,78 @@ impl PyStore {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    /// With finish=False, the store can still change.
     #[staticmethod]
-    fn from_dict(root: &Bound<PyDict>) -> PyResult<Self> {
+    #[pyo3(signature = (root, finish=true))]
+    fn from_dict(root: &Bound<PyDict>, finish: bool) -> PyResult<Self> {
         let mut store = PyStore::new();
         let mut ingest = store.ingest()?;
         ingest.node(NONE, "", root)?;
-        ingest.store.finish();
+        if finish {
+            ingest.store.finish();
+        }
         Ok(store)
     }
 
-    /// The store to_bytes() saved. ValueError if the data is damaged or in another version of the format: build the
-    /// store again then.
+    /// The store to_bytes() saved; with finish=False, it can still change. ValueError if the data is damaged or in
+    /// another version of the format: build the store again then.
     #[staticmethod]
-    fn from_bytes(py: Python, data: &[u8]) -> PyResult<Self> {
-        py.detach(|| Store::from_bytes(data)).map(PyStore::of).map_err(PyValueError::new_err)
+    #[pyo3(signature = (data, finish=true))]
+    fn from_bytes(py: Python, data: &[u8], finish: bool) -> PyResult<Self> {
+        py.detach(|| Store::from_bytes(data, finish)).map(PyStore::of).map_err(PyValueError::new_err)
     }
 
-    /// The whole store, for a cache: from_bytes() loads it faster than building it again. ValueError if a metadata
-    /// value is a Python object the store only refers to (datetime, numpy scalar...).
+    /// The whole store, finished or not, for a cache: from_bytes() loads it faster than building it again. Rows are
+    /// numbered again: don't keep them across. ValueError if a metadata value is a Python object the store only refers
+    /// to (datetime, numpy scalar...).
     fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let data = py.detach(|| self.st().to_bytes()).map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &data))
     }
 
-    /// Builder API: one call per node, parents before children; call finish() at the end.
+    /// Builder API: one call per node, parents before children; call finish() at the end. The first node is the root,
+    /// with no parent. Until finish(), the store can be read and changed like nested dicts: adding on an existing key
+    /// replaces what was there, in its place. Rows never change, those of removed nodes are not used again.
     #[pyo3(signature = (parent, key, name, kind, provider, uid, meta=None))]
     fn add(
         &mut self, parent: Option<u32>, key: &str, name: &str, kind: &str, provider: &str, uid: &str,
         meta: Option<&Bound<PyDict>>,
     ) -> PyResult<u32> {
+        match parent {
+            Some(p) => { self.check(p)?; }
+            None if self.st().len() > 0 => return Err(PyValueError::new_err("this store already has a root")),
+            None => {}
+        }
         let mut ingest = self.ingest()?;
         let id = ingest.store.start_node(parent.unwrap_or(NONE), NodeFields { key, name, kind, provider, uid });
         for (k, v) in meta.into_iter().flat_map(|m| m.iter()) {
-            ingest.meta(&k.str()?.to_string(), &v)?;
+            ingest.meta(id, &k.str()?.to_string(), &v)?;
         }
         Ok(id)
+    }
+
+    /// Adds or overwrites one metadata value; a child of that name is removed.
+    fn set_meta(&mut self, i: u32, key: &str, value: &Bound<PyAny>) -> PyResult<()> {
+        let i = self.check(i)?;
+        let mut ingest = self.ingest()?;
+        let value = ingest.val(value)?;
+        ingest.store.set_meta(i, key, value);
+        Ok(())
+    }
+
+    /// Removes what the node has under `key`: a metadata value, or a child and everything below it. False if nothing.
+    fn remove(&mut self, i: u32, key: &str) -> PyResult<bool> {
+        let i = self.check(i)?;
+        Ok(self.ingest()?.store.remove(i, key))
+    }
+
+    #[pyo3(signature = (i, *, name=None, kind=None, provider=None, uid=None))]
+    fn set_fields(
+        &mut self, i: u32, name: Option<&str>, kind: Option<&str>, provider: Option<&str>, uid: Option<&str>,
+    ) -> PyResult<()> {
+        let i = self.check(i)?;
+        self.ingest()?.store.set_fields(i, [name, kind, provider, uid]);
+        Ok(())
     }
 
     fn finish(&mut self) -> PyResult<()> {
@@ -251,6 +293,12 @@ impl PyStore {
         Ok(())
     }
 
+    #[getter(finished)]
+    fn is_finished(&self) -> bool {
+        self.st().is_finished()
+    }
+
+    /// Number of rows, those of removed nodes included.
     fn __len__(&self) -> usize {
         self.st().len()
     }
@@ -291,8 +339,8 @@ impl PyStore {
         self.st().get(self.check(i)?, key).map(|m| out.meta(m)).transpose()
     }
 
-    fn find_uid(&self, provider: &str, uid: &str) -> Option<u32> {
-        self.st().find_uid(provider, uid)
+    fn find_uid(&self, provider: &str, uid: &str) -> PyResult<Option<u32>> {
+        Ok(self.finished()?.find_uid(provider, uid))
     }
 
     /// One attribute of a node, for the views: (True, child row) or (False, metadata value); None if absent.
@@ -339,13 +387,14 @@ impl PyStore {
 
     /// Builds SciQLop's search corpus (one path and one meta text per leaf) and its BM25F index.
     #[pyo3(signature = (leaf_kinds=inventory::LEAF_KINDS.map(str::to_owned).to_vec()))]
-    fn build_search(&self, py: Python, leaf_kinds: Vec<String>) -> usize {
+    fn build_search(&self, py: Python, leaf_kinds: Vec<String>) -> PyResult<usize> {
+        self.finished()?;
         let kinds: Vec<&str> = leaf_kinds.iter().map(String::as_str).collect();
         let shared = &self.shared;
-        py.detach(|| {
+        Ok(py.detach(|| {
             shared.search.get_or_init(|| search::SearchIndex::build(&shared.store, &kinds, search::Place::default()))
                 .leaves.len()
-        })
+        }))
     }
 
     fn search_heap_bytes(&self) -> usize {

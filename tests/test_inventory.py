@@ -202,7 +202,7 @@ def test_each_change_is_one_step():
 def test_mounting_shares_the_store():
     inv, s = Inventory(), server_segment()
     inv.attach("x", s)
-    with pytest.raises(ValueError, match="shared"):
+    with pytest.raises(ValueError, match="finished"):
         s.add(0, "y", "y", "SpeasyIndex", "p", "y")
 
 
