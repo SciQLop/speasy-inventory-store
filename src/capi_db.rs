@@ -7,7 +7,7 @@
 //!   read of freed memory.
 use crate::json::value_json;
 use crate::store::{Store, Val, OTHER};
-use crate::inventory::{Change, Inventory, NodeId, Snapshot};
+use crate::inventory::{Change, Inventory, NodeId, Snapshot, ROOT};
 use hashbrown::HashMap;
 use std::ffi::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -421,6 +421,9 @@ extern "C" fn text(conn: Conn, version: u64, id: NodeId, which: u32, sink: Optio
     guarded(|| {
         let sink = sink.ok_or(BAD_ARGUMENT)?;
         let s = snapshot(conn, version)?;
+        if id != ROOT && s.at(id).is_none() {
+            return Err(NOT_FOUND);
+        }
         if which == TEXT_KEY {
             send_text(sink, ctx, s.key(id));
             return Ok(());

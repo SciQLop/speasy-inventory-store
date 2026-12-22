@@ -251,6 +251,17 @@ impl Snapshot {
         });
     }
 
+    /// The node a search result stands for. A filled node is found by its content, the root of the filling segment, and
+    /// no longer by what its own row says.
+    fn found(&self, m: &Mount, row: u32) -> Option<NodeId> {
+        let id = node(m.seg, row);
+        match row {
+            _ if self.fills.contains_key(&id) => None,
+            0 if m.origin == Origin::Filling => Some(m.host),
+            _ => Some(id),
+        }
+    }
+
     /// SciQLop's flat filter pass over every segment: (node, fuzzy score).
     pub fn search(&self, query: &str) -> Vec<(NodeId, i32)> {
         let q = parse(query);
@@ -258,7 +269,7 @@ impl Snapshot {
             .par_iter()
             .flat_map_iter(|m| {
                 let index = m.search();
-                index.fuzzy(m.store(), &q).into_iter().map(move |(i, s)| (node(m.seg, index.leaves[i]), s))
+                index.fuzzy(m.store(), &q).into_iter().filter_map(move |(i, s)| Some((self.found(m, index.leaves[i])?, s)))
             })
             .collect()
     }
@@ -269,7 +280,7 @@ impl Snapshot {
         let indexes: Vec<&SearchIndex> = mounts.par_iter().map(|m| m.search()).collect();
         bm25_multi(&indexes, text)
             .into_iter()
-            .map(|(x, leaf, s)| (node(mounts[x].seg, indexes[x].leaves[leaf]), s))
+            .filter_map(|(x, leaf, s)| Some((self.found(mounts[x], indexes[x].leaves[leaf])?, s)))
             .collect()
     }
 

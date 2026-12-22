@@ -1,5 +1,5 @@
 //! speasy's inventory JSON (indexes.to_dict, version 2) in and out of the store.
-use crate::store::{Meta, NodeFields, Store, Val, NONE};
+use crate::store::{Meta, NodeFields, Store, Val, MAX_VALUE_DEPTH, NONE};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -65,24 +65,30 @@ pub fn from_json(text: &str) -> serde_json::Result<Store> {
     let root: Value = serde_json::from_str(&quote_nonfinite(text))?;
     let mut store = Store::default();
     if let Some(root) = as_node(&root) {
-        load(&mut store, NONE, "", root);
+        load(&mut store, NONE, "", root)?;
     }
     store.finish();
     Ok(store)
 }
 
-fn to_val(store: &mut Store, v: &Value) -> Val {
-    match v {
+fn to_val(store: &mut Store, v: &Value, depth: usize) -> serde_json::Result<Val> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(serde::de::Error::custom("a metadata value is nested too deep"));
+    }
+    Ok(match v {
         Value::String(s) => nonfinite(s).map_or_else(|| Val::Str(store.s.intern(s)), Val::Float),
         Value::Number(n) => n.as_i64().map_or_else(|| Val::Float(n.as_f64().unwrap_or(f64::NAN)), Val::Int),
         Value::Bool(b) => Val::Bool(*b),
         Value::Null => Val::Null,
-        Value::Array(a) => Val::List(a.iter().map(|x| to_val(store, x)).collect()),
-        Value::Object(o) => Val::Dict(o.iter().map(|(k, x)| (store.s.intern(k), to_val(store, x))).collect()),
-    }
+        Value::Array(a) => Val::List(a.iter().map(|x| to_val(store, x, depth + 1)).collect::<Result<_, _>>()?),
+        Value::Object(o) => Val::Dict(
+            o.iter().map(|(k, x)| Ok((store.s.intern(k), to_val(store, x, depth + 1)?))).collect::<serde_json::Result<_>>()?,
+        ),
+    })
 }
 
-fn load(store: &mut Store, parent: u32, key: &str, node: &Map<String, Value>) {
+/// No check of the tree's depth: serde_json refuses 128 levels, the store's own limit is higher.
+fn load(store: &mut Store, parent: u32, key: &str, node: &Map<String, Value>) -> serde_json::Result<()> {
     let field = |k: &str| node.get(k).and_then(Value::as_str).unwrap_or("");
     let fields = NodeFields {
         key,
@@ -97,14 +103,15 @@ fn load(store: &mut Store, parent: u32, key: &str, node: &Map<String, Value>) {
         match as_node(v) {
             Some(child) => children.push((k, child)),
             None => {
-                let value = to_val(store, v);
+                let value = to_val(store, v, 0)?;
                 store.push_meta(id, k, value);
             }
         }
     }
     for (k, child) in children {
-        load(store, id, k, child);
+        load(store, id, k, child)?;
     }
+    Ok(())
 }
 
 /// A value, serialized the way speasy's to_json (version 2) writes it: tuples as arrays, opaque values as str().

@@ -238,6 +238,17 @@ def test_too_deep_a_value_is_refused():
         store.set_meta(a, "x", [value])
 
 
+def test_json_has_the_same_limit_for_values():
+    value = 1
+    for _ in range(64):
+        value = [value]
+    tree = {"__spz_type__": FOLDER, "x": value}
+    assert NativeStore.from_bytes(NativeStore.from_json(json.dumps(tree)).to_bytes()).get(0, "x") == value
+    tree["x"] = {"k": value}
+    with pytest.raises(ValueError, match="nested"):
+        NativeStore.from_json(json.dumps(tree))
+
+
 def deepest():
     store, row, levels = NativeStore(), None, 0
     with pytest.raises(ValueError, match="too deep"):
@@ -291,6 +302,34 @@ def test_only_finished_stores_can_be_attached():
         with pytest.raises(ValueError, match=r"finish\(\)"):
             inventory.attach("p", store)
     assert inventory.children(0) == [] and inventory.seq == Inventory().seq
+
+
+def test_a_refused_store_leaves_the_tree_in_place():
+    inventory, good = Inventory(), small()[0]
+    good.finish()
+    inventory.attach("p", good)
+    before = inventory.children(0), inventory.seq
+    with pytest.raises(ValueError):
+        inventory.attach("p", small()[0])
+    with pytest.raises(ValueError):
+        inventory.fill(inventory.children(0)[0], small()[0])
+    assert (inventory.children(0), inventory.seq) == before
+
+
+def test_a_filled_product_is_found_at_its_place():
+    """The root of a filling store is no node of its own: it stands for the node it fills."""
+    host, folder, _ = small()
+    lazy = add(host, folder, "lazy", LEAF)
+    host.finish()
+    filling = NativeStore()
+    add(filling, None, "lazy", LEAF, {"description": "magnetic field"})
+    filling.finish()
+    inventory = Inventory()
+    node = (inventory.attach("p", host) << 32) | lazy
+    inventory.fill(node, filling)
+    for query in ("lazy", "magnetic"):
+        assert [n for n, _ in inventory.search(query)] == [node]
+        assert [n for n, _ in inventory.bm25(query)] == [node]
 
 
 class Node:

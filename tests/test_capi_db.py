@@ -2,11 +2,13 @@
 use, hostile input at every entry point: wrong connections, unpinned versions, random node ids, invalid UTF-8, null
 out-pointers and callbacks, small buffers. Every call must return a status; none may crash the process."""
 import ctypes as C
+import gc
 import os
 import random
 import subprocess
 import sys
 import textwrap
+import weakref
 
 import pytest
 
@@ -146,6 +148,41 @@ def test_hostile_input_returns_a_status(big):
     assert api.unpin(conn, 12345) == BAD_VERSION
     assert api.pin(conn, 10 ** 12) == BAD_VERSION  # no such version
     assert api.connect(None, C.byref(out)) == BAD_ARGUMENT
+
+
+def test_no_text_for_an_unknown_node(big):
+    _, api, conn, v = big
+    for which in range(7):
+        assert text(api, conn, v, (1 << 32) | 10 ** 9, which)[0] in (NOT_FOUND, BAD_ARGUMENT)
+    assert text(api, conn, v, ROOT, DISPLAY) == (OK, "")
+
+
+def test_a_reader_too_far_behind_is_told_to_start_again():
+    inv, store = Inventory(), server_segment()
+    api, conn = connect(inv)
+    for _ in range(2500):
+        inv.attach("hapi", store)
+        inv.detach("hapi")
+    assert api.changes(conn, 0, CHANGE(lambda *_: None), None) == RESET_NEEDED
+
+
+def test_python_objects_can_be_freed_from_any_thread():
+    class Value:
+        pass
+    store = NativeStore()
+    store.add(None, "", "p", "SpeasyIndex", "p", "p", {"x": Value()})
+    alive = weakref.ref(store.get(0, "x"))
+    store.finish()
+    inv = Inventory()
+    inv.attach("p", store)
+    api, conn = connect(inv)
+    del inv, store
+    gc.collect()
+    assert alive() is not None  # held by the connection only
+    assert api.disconnect(conn) == OK  # ctypes releases the GIL during the call
+    Inventory()  # any later call into the library
+    gc.collect()
+    assert alive() is None
 
 
 def test_use_after_disconnect_is_an_error():
