@@ -9,6 +9,7 @@ mod store;
 use json::{NodeRef, SPZ_KEYS};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::sync::Arc;
 use store::{MAX_VALUE_DEPTH, Meta, NodeFields, OTHER, Store, Val, NONE};
@@ -90,6 +91,13 @@ impl Ingest<'_> {
     }
 }
 
+/// math.nan itself: Python finds two lists holding NaN equal only if it is the same object.
+fn nan(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    static NAN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let nan = NAN.get_or_try_init(py, || py.import("math")?.getattr("nan").map(Bound::unbind))?;
+    Ok(nan.bind(py).clone())
+}
+
 fn is_plain_dict(d: &Bound<PyDict>) -> bool {
     d.is_exact_instance_of::<PyDict>() && d.keys().iter().all(|k| k.is_exact_instance_of::<PyString>())
 }
@@ -128,6 +136,7 @@ impl<'py, 'a> Out<'py, 'a> {
         Ok(match v {
             Val::Str(id) => self.s(*id).into_any(),
             Val::Int(i) => i.into_pyobject(py)?.into_any(),
+            Val::Float(f) if f.is_nan() => nan(py)?,
             Val::Float(f) => f.into_pyobject(py)?.into_any(),
             Val::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
             Val::Null => py.None().into_bound(py),

@@ -1,6 +1,7 @@
 """A store can be read and changed until finish(), like the Python tree speasy's providers build."""
 import datetime
 import json
+import math
 import random
 import threading
 
@@ -204,6 +205,16 @@ def test_python_objects_are_not_mixed_up_after_a_failure():
     when = datetime.datetime(2026, 1, 1)
     store.set_meta(a, "when", when)
     assert store.get(a, "when") is when
+
+
+def test_nan_is_always_the_same_object():
+    """Python finds [nan] equal to [nan] only if both hold the same object: CDAWeb has thousands of FILLVAL = [nan]."""
+    store, _, (a, *_) = small()
+    store.set_meta(a, "x", float("nan"))
+    store.set_meta(a, "y", [float("nan"), (float("nan"),), {"k": float("nan")}])
+    for form in (store, NativeStore.from_bytes(store.to_bytes())):
+        assert form.get(a, "x") is form.meta(a)["x"] is form.lookup(a, "x")[1] is math.nan
+        assert form.get(a, "y") == form.meta(a)["y"] == [math.nan, (math.nan,), {"k": math.nan}]
 
 
 def test_metadata_keys_that_read_the_same_are_one_key():
