@@ -384,3 +384,13 @@ def test_a_view_replaying_any_sequence_stays_right(seed):
     assert paths(inv) == []
     mirror.follow()
     mirror.api.disconnect(mirror.conn)
+
+
+def test_a_product_without_uid_has_no_speasy_id():
+    inv = Inventory()
+    s = NativeStore()
+    s.add(None, "", "", "VirtualProduct", "mine", "", {"units": "nT"})
+    s.finish()
+    inv.add(["vp"], s)
+    assert [inv.bm25(word) for word in ("speasy", "stable", "uid")] == [[], [], []]
+    assert inv.bm25("mine") and inv.bm25("units")

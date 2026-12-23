@@ -95,12 +95,15 @@ pub fn leaf_texts(st: &Store, row: u32, place: &Place) -> (String, String) {
         .filter(|(k, _)| !k.starts_with('_'))
         .filter_map(|(k, v)| scalar_text(st, &v).map(|t| (k.to_owned(), t)))
         .collect();
-    fields.extend([
-        ("uid".into(), st.uid(row).into()),
-        ("provider".into(), st.provider(row).into()),
-        ("speasy_id".into(), speasy_id.clone()),
-        ("stable_id".into(), speasy_id),
-    ]);
+    fields.push(("provider".into(), st.provider(row).into()));
+    if !st.uid(row).is_empty() {
+        // without a uid it is no provider's product: only its metadata says what it is
+        fields.extend([
+            ("uid".into(), st.uid(row).into()),
+            ("speasy_id".into(), speasy_id.clone()),
+            ("stable_id".into(), speasy_id),
+        ]);
+    }
     if !description.is_empty() {
         fields.push(("instrument_description".into(), description));
     }
