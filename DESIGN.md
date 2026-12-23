@@ -122,6 +122,7 @@ speasy's inventory never exists all at once:
 A single store, frozen once, can't follow that. So the inventory is one logical store made of immutable segments:
 - **a provider's tree is attached under the root** when it starts, and a refresh replaces it;
 - **a lazy node is filled in place** by a segment holding its new content, and keeps its id;
+- **another inventory is attached under the root**: it keeps its ids, its search indexes and its own changes, which are logged here too;
 - **a product is added at a path**, one by one: virtual products, scenes, plugin nodes (`add(path, store)`, `remove(path)`).
 
 Rules for added products (`tests/test_added.py`):

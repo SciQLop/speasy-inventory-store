@@ -471,6 +471,12 @@ struct PyInventory {
     inner: Arc<inventory::Inventory>,
 }
 
+#[derive(FromPyObject)]
+enum Attachable<'py> {
+    Store(PyRef<'py, PyStore>),
+    Inventory(PyRef<'py, PyInventory>),
+}
+
 #[pymethods]
 impl PyInventory {
     #[new]
@@ -478,9 +484,15 @@ impl PyInventory {
         PyInventory { inner: Arc::new(inventory::Inventory::default()) }
     }
 
-    /// Attaches `store` under the root as `key`, replacing what was there. Returns its segment.
-    fn attach(&self, key: &str, store: PyRef<'_, PyStore>) -> PyResult<u32> {
-        self.inner.attach(key, store.shared.clone()).map_err(|e| mount_error(e, key))
+    /// Attaches `content`, a NativeStore or another Inventory, under the root as `key`, replacing what was there.
+    /// Returns its segment. An inventory keeps its node ids and goes on changing: what changes in it shows here too.
+    /// Searches cover both, scored as a single inventory.
+    fn attach(&self, key: &str, content: Attachable<'_>) -> PyResult<u32> {
+        match content {
+            Attachable::Store(store) => self.inner.attach(key, store.shared.clone()),
+            Attachable::Inventory(inventory) => self.inner.link(key, inventory.inner.clone()),
+        }
+        .map_err(|e| mount_error(e, key))
     }
 
     fn detach(&self, key: &str) -> bool {
@@ -573,7 +585,8 @@ fn mount_error(error: inventory::MountError, target: &str) -> PyErr {
         NotFinished => "the store is empty or unfinished: build it and call finish() first".to_owned(),
         BadPath => format!("bad path {target:?}: it needs at least one key, and no empty one"),
         PathTaken => format!("{target} is a provider's own node: it can't be replaced"),
-        AlreadyMounted => "this store is already in the inventory: build another one".to_owned(),
+        AlreadyMounted => format!("{target}: what you add is already in this inventory, it can't show twice"),
+        InsideItself => format!("{target}: an inventory can't contain itself"),
     })
 }
 

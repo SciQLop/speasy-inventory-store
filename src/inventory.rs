@@ -8,6 +8,9 @@
 //! - added at a path, one by one: virtual products, scenes, plugin nodes. They come after the provider's own children,
 //!   and are remembered by path: a provider's refresh drops its tree, then puts them back.
 //!
+//! Another inventory can be attached under the root too: its tree shows below a folder, with its own ids (segments are
+//! numbered per process) and its own search indexes. It keeps changing on its own; each of its changes is logged here.
+//!
 //! Node ids are (segment << 32 | row). A filled node keeps its id: its content comes from the filling segment's root.
 //! Readers work on snapshots (an Arc). Each change makes a new snapshot and logs which child rows appeared or
 //! disappeared under which node, so a Qt model replays the changes with matching begin/end row signals.
@@ -18,7 +21,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// One segment: a store plus what is derived from it lazily; shared by its Python object and the inventory.
 pub struct Shared {
@@ -60,6 +63,7 @@ enum Origin {
     Filling,  // its root stands for its host
     Added,    // its root is a child of its host
     Folder,   // like Added, but created on the way to an added node: gone when empty
+    Linked,   // the folder another inventory shows in
 }
 
 pub struct Mount {
@@ -88,6 +92,12 @@ struct Added {
     shared: Arc<Shared>,
 }
 
+/// Another inventory shown under a folder, at the version seen last.
+struct Link {
+    inventory: Arc<Inventory>,
+    content: Arc<Snapshot>,
+}
+
 /// Persistent maps: a version shares every entry it didn't change with the version before it, so the change log can
 /// keep thousands of versions while HAPI loads its datasets one by one (a plain map is copied whole each time).
 #[derive(Clone, Default)]
@@ -99,9 +109,33 @@ pub struct Snapshot {
     /// Segments added under a node, after its own children (those under the root are in `top`).
     adds: imbl::HashMap<NodeId, imbl::Vector<u32>>,
     added: imbl::Vector<Arc<Added>>,
+    /// By the segment of their folder.
+    links: imbl::HashMap<u32, Arc<Link>>,
 }
 
 impl Snapshot {
+    fn holds(&self, seg: u32) -> bool {
+        self.mounts.contains_key(&seg) || self.links.values().any(|l| l.content.holds(seg))
+    }
+
+    /// The linked inventory `id` belongs to, with the segment of its folder.
+    fn linked(&self, id: NodeId) -> Option<(u32, &Snapshot)> {
+        let seg = split(id).0;
+        if id == ROOT || self.mounts.contains_key(&seg) {
+            return None;
+        }
+        self.links.iter().find(|(_, l)| l.content.holds(seg)).map(|(&folder, l)| (folder, l.content.as_ref()))
+    }
+
+    /// Where the children of `id` come from when it is a linked inventory's node or its folder: that inventory, and
+    /// the node there.
+    fn linked_children(&self, id: NodeId) -> Option<(&Snapshot, NodeId)> {
+        match self.links.get(&split(id).0) {
+            Some(link) => Some((link.content.as_ref(), ROOT)),
+            None => self.linked(id).map(|(_, content)| (content, id)),
+        }
+    }
+
     /// The segment and row holding `id`'s content: a filled node reads its filling segment's root.
     pub fn resolve(&self, id: NodeId) -> Option<(&Mount, u32)> {
         if id == ROOT {
@@ -111,7 +145,10 @@ impl Snapshot {
             return self.mounts.get(seg).map(|m| (m.as_ref(), 0));
         }
         let (seg, row) = split(id);
-        self.mounts.get(&seg).filter(|m| m.store().is_live(row)).map(|m| (m.as_ref(), row))
+        match self.mounts.get(&seg) {
+            Some(m) => m.store().is_live(row).then_some((m.as_ref(), row)),
+            None => self.linked(id)?.1.resolve(id),
+        }
     }
 
     pub fn at(&self, id: NodeId) -> Option<(&Store, u32)> {
@@ -130,8 +167,11 @@ impl Snapshot {
         self.own_count(id) + self.adds.get(&id).map_or(0, |a| a.len() as u32)
     }
 
-    /// Children `id` has in its own segment, without the added ones.
+    /// Children `id` has in its own segment or linked inventory, without the added ones.
     fn own_count(&self, id: NodeId) -> u32 {
+        if let Some((content, there)) = self.linked_children(id) {
+            return content.child_count(there);
+        }
         self.at(id).map_or(0, |(st, row)| st.children(row).len() as u32)
     }
 
@@ -139,17 +179,23 @@ impl Snapshot {
         if id == ROOT {
             return self.top.get(i as usize).map(|&seg| node(seg, 0));
         }
-        let (m, row) = self.resolve(id)?;
-        let own = m.store().children(row);
-        if let Some(&c) = own.get(i as usize) {
-            return Some(node(m.seg, c));
+        let own = self.own_count(id);
+        if i >= own {
+            return self.adds.get(&id)?.get((i - own) as usize).map(|&seg| node(seg, 0));
         }
-        self.adds.get(&id)?.get(i as usize - own.len()).map(|&seg| node(seg, 0))
+        if let Some((content, there)) = self.linked_children(id) {
+            return content.child(there, i);
+        }
+        let (m, row) = self.resolve(id)?;
+        m.store().children(row).get(i as usize).map(|&c| node(m.seg, c))
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         if id == ROOT {
             return None;
+        }
+        if let Some((folder, content)) = self.linked(id) {
+            return content.parent(id).map(|p| if p == ROOT { node(folder, 0) } else { p });
         }
         let (seg, row) = split(id);
         let m = self.mounts.get(&seg).filter(|m| m.store().is_live(row))?;
@@ -163,6 +209,9 @@ impl Snapshot {
     }
 
     pub fn row_in_parent(&self, id: NodeId) -> Option<u32> {
+        if let Some((_, content)) = self.linked(id) {
+            return content.row_in_parent(id);
+        }
         let parent = self.parent(id)?;
         let (seg, row) = split(id);
         if parent == ROOT {
@@ -179,9 +228,12 @@ impl Snapshot {
         if id == ROOT {
             return self.top.iter().find(|s| self.mounts.get(*s).is_some_and(|m| &*m.key == key)).map(|&s| node(s, 0));
         }
-        let (m, row) = self.resolve(id)?;
-        if let Some(c) = m.store().find_child(row, key) {
-            return Some(node(m.seg, c));
+        let own = match self.linked_children(id) {
+            Some((content, there)) => content.find_child(there, key),
+            None => self.resolve(id).and_then(|(m, row)| Some(node(m.seg, m.store().find_child(row, key)?))),
+        };
+        if own.is_some() {
+            return own;
         }
         self.adds.get(&id)?.iter().find(|s| self.mounts.get(*s).is_some_and(|m| &*m.key == key)).map(|&s| node(s, 0))
     }
@@ -238,15 +290,17 @@ impl Snapshot {
         place
     }
 
-    fn mounts(&self) -> Vec<&Mount> {
-        let mut m: Vec<&Mount> = self.mounts.values().map(Arc::as_ref).collect();
-        m.sort_by_key(|m| m.seg); // stable order: results don't depend on hash order
+    /// Every segment, those of linked inventories included, with the version it belongs to.
+    fn mounts(&self) -> Vec<(&Snapshot, &Mount)> {
+        let mut m: Vec<(&Snapshot, &Mount)> = self.mounts.values().map(|m| (self, m.as_ref())).collect();
+        m.extend(self.links.values().flat_map(|l| l.content.mounts()));
+        m.sort_by_key(|(_, m)| m.seg); // stable order: results don't depend on hash order
         m
     }
 
     /// Builds every segment's search index now, in parallel, instead of on the first search.
     pub fn prepare_search(&self) {
-        self.mounts().par_iter().for_each(|m| {
+        self.mounts().par_iter().for_each(|(_, m)| {
             m.search();
         });
     }
@@ -267,9 +321,9 @@ impl Snapshot {
         let q = parse(query);
         self.mounts()
             .par_iter()
-            .flat_map_iter(|m| {
+            .flat_map_iter(|&(owner, m)| {
                 let index = m.search();
-                index.fuzzy(m.store(), &q).into_iter().filter_map(move |(i, s)| Some((self.found(m, index.leaves[i])?, s)))
+                index.fuzzy(m.store(), &q).into_iter().filter_map(move |(i, s)| Some((owner.found(m, index.leaves[i])?, s)))
             })
             .collect()
     }
@@ -277,10 +331,13 @@ impl Snapshot {
     /// SciQLop's BM25F signal over every segment, with corpus-wide statistics: (node, raw score).
     pub fn bm25(&self, text: &str) -> Vec<(NodeId, f64)> {
         let mounts = self.mounts();
-        let indexes: Vec<&SearchIndex> = mounts.par_iter().map(|m| m.search()).collect();
+        let indexes: Vec<&SearchIndex> = mounts.par_iter().map(|(_, m)| m.search()).collect();
         bm25_multi(&indexes, text)
             .into_iter()
-            .filter_map(|(x, leaf, s)| Some((self.found(mounts[x], indexes[x].leaves[leaf])?, s)))
+            .filter_map(|(x, leaf, s)| {
+                let (owner, m) = mounts[x];
+                Some((owner.found(m, indexes[x].leaves[leaf])?, s))
+            })
             .collect()
     }
 
@@ -294,6 +351,55 @@ impl Snapshot {
         self.fills.retain(|_, s| *s != seg);
         self.adds.retain(|host, _| split(*host).0 != seg);
         self.mounts.remove(&seg);
+        if self.links.remove(&seg).is_some() {
+            self.drop_orphans();
+        }
+    }
+
+    /// Drops what was added inside a linked inventory's nodes that are gone.
+    fn drop_orphans(&mut self) {
+        let orphans: Vec<u32> = self.adds.iter().filter(|(host, _)| self.at(**host).is_none())
+            .flat_map(|(_, segments)| segments.iter().copied()).collect();
+        for seg in orphans {
+            self.drop_segment(seg);
+        }
+        let gone: Vec<NodeId> = self.adds.keys().copied().filter(|&host| self.at(host).is_none()).collect();
+        for host in gone {
+            self.adds.remove(&host);
+        }
+    }
+
+    /// Takes out what was added under `host`, for place_missing() to put back.
+    fn take_out_added(&mut self, log: Log, host: NodeId) {
+        for seg in self.adds.get(&host).cloned().unwrap_or_default() {
+            self.take_out(log, node(seg, 0));
+        }
+    }
+
+    /// Shows version `content` of the inventory linked at `folder`, one logged step after the version before.
+    fn follow(&mut self, log: Log, folder: u32, inventory: &Arc<Inventory>, change: Change, content: Arc<Snapshot>) {
+        let host = if change.host == ROOT { node(folder, 0) } else { change.host };
+        if change.kind == CHANGE_INSERTED {
+            self.take_out_added(log, host); // a new node may take the path of an added one
+        }
+        self.links.insert(folder, Arc::new(Link { inventory: inventory.clone(), content }));
+        self.drop_orphans();
+        log(self, change.kind, host, change.position, change.count);
+    }
+
+    /// Like follow(), when the steps in between are not known: everything goes, then comes back.
+    fn follow_from_scratch(&mut self, log: Log, folder: u32, inventory: &Arc<Inventory>, content: Arc<Snapshot>) {
+        let host = node(folder, 0);
+        self.take_out_added(log, host);
+        let before = self.own_count(host);
+        for (kind, count, content) in [(CHANGE_REMOVED, before, Arc::default()),
+                                       (CHANGE_INSERTED, content.child_count(ROOT), content)] {
+            self.links.insert(folder, Arc::new(Link { inventory: inventory.clone(), content }));
+            self.drop_orphans();
+            if count > 0 {
+                log(self, kind, host, 0, count);
+            }
+        }
     }
 
     /// Inserts `shared`'s root under `host`, at row `position` (the end if None).
@@ -405,8 +511,7 @@ pub type Notify = extern "C" fn(ctx: *mut c_void);
 
 struct Subscriber {
     token: u64,
-    notify: Notify,
-    ctx: usize,
+    notify: Box<dyn Fn() + Send + Sync>,
     active: AtomicBool,
     calling: Mutex<()>, // held during a call: unsubscribe() waits on it
 }
@@ -425,7 +530,16 @@ pub struct Inventory {
     current: Mutex<Arc<Snapshot>>,
     log: Mutex<VecDeque<(Change, Arc<Snapshot>)>>,
     subscribers: Mutex<Vec<Arc<Subscriber>>>,
-    next_token: AtomicU64,
+    /// The linked inventories this one listens to: by folder segment, with the subscription.
+    listening: Mutex<Vec<(u32, Arc<Inventory>, u64)>>,
+}
+
+impl Drop for Inventory {
+    fn drop(&mut self) {
+        for (_, inventory, token) in self.listening.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            inventory.forget(token);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -437,6 +551,7 @@ pub enum MountError {
     BadPath,
     PathTaken,
     AlreadyMounted,
+    InsideItself,
 }
 
 impl Inventory {
@@ -455,7 +570,91 @@ impl Inventory {
             snap.insert(log, shared, ROOT, key, Origin::Attached, position);
             snap.place_missing(log);
         });
+        self.stop_listening_to_detached();
         Ok(seg)
+    }
+
+    /// Shows `other` under the root as `key`, replacing what was there. What changes in it later shows here too.
+    pub fn link(self: &Arc<Self>, key: &str, other: Arc<Inventory>) -> Result<u32, MountError> {
+        static LINKING: Mutex<()> = Mutex::new(()); // two links made at once could close a loop neither sees
+        let _linking = LINKING.lock().unwrap_or_else(|e| e.into_inner());
+        if other.contains(self) {
+            return Err(MountError::InsideItself);
+        }
+        let folder = folder_segment(key);
+        let seg = segment_of(&folder);
+        let token = other.listen({
+            let me: Weak<Inventory> = Arc::downgrade(self);
+            Box::new(move || {
+                // Again after what this inventory's own subscribers wrote to `other`: nobody else tells about it.
+                while me.upgrade().is_some_and(|me| me.catch_up(seg)) {}
+            })
+        });
+        self.listening.lock().unwrap_or_else(|e| e.into_inner()).push((seg, other.clone(), token));
+        let mut result = Ok(seg);
+        self.change(|snap, log| {
+            let content = other.snapshot();
+            let old = snap.find_child(ROOT, key);
+            let replaced = old.map_or(0, |id| split(id).0);
+            if snap.links.iter().any(|(&folder, l)| folder != replaced && l.inventory.shares_with(&other)) {
+                result = Err(MountError::AlreadyMounted);
+                return;
+            }
+            let position = old.and_then(|old| snap.take_out(log, old));
+            snap.links.insert(seg, Arc::new(Link { inventory: other.clone(), content }));
+            snap.insert(log, folder, ROOT, key, Origin::Linked, position);
+            snap.place_missing(log);
+        });
+        self.stop_listening_to_detached();
+        while self.catch_up(seg) {}
+        result
+    }
+
+    /// Whether `other` is this inventory, or shows somewhere in it.
+    fn contains(self: &Arc<Self>, other: &Arc<Inventory>) -> bool {
+        Arc::ptr_eq(self, other) || self.snapshot().links.values().any(|l| l.inventory.contains(other))
+    }
+
+    /// Whether an inventory shows somewhere in both.
+    fn shares_with(self: &Arc<Self>, other: &Arc<Inventory>) -> bool {
+        other.contains(self) || self.snapshot().links.values().any(|l| l.inventory.shares_with(other))
+    }
+
+    /// Shows what changed in the inventory linked at `folder`. False when nothing did.
+    fn catch_up(&self, folder: u32) -> bool {
+        let mut changed = false;
+        self.change(|snap, log| {
+            let Some(link) = snap.links.get(&folder).cloned() else { return };
+            match link.inventory.changes_since(link.content.seq) {
+                Ok(steps) => {
+                    changed = !steps.is_empty();
+                    for (step, content) in steps {
+                        snap.follow(log, folder, &link.inventory, step, content);
+                    }
+                }
+                Err(()) => {
+                    changed = true;
+                    snap.follow_from_scratch(log, folder, &link.inventory, link.inventory.snapshot());
+                }
+            }
+            if changed {
+                snap.place_missing(log);
+            }
+        });
+        changed
+    }
+
+    fn stop_listening_to_detached(&self) {
+        let snap = self.snapshot();
+        let detached: Vec<_> = {
+            let mut listening = self.listening.lock().unwrap_or_else(|e| e.into_inner());
+            let (kept, detached) = listening.drain(..).partition(|(folder, _, _)| snap.links.contains_key(folder));
+            *listening = kept;
+            detached
+        };
+        for (_, inventory, token) in detached {
+            inventory.forget(token);
+        }
     }
 
     pub fn detach(&self, key: &str) -> bool {
@@ -467,6 +666,7 @@ impl Inventory {
                 found = true;
             }
         });
+        self.stop_listening_to_detached();
         found
     }
 
@@ -481,7 +681,7 @@ impl Inventory {
         let seg = segment_of(&shared);
         let mut result = Ok(node(seg, 0));
         self.change(|snap, log| {
-            if snap.mounts.contains_key(&seg) || snap.added.iter().any(|a| segment_of(&a.shared) == seg) {
+            if snap.holds(seg) || snap.added.iter().any(|a| segment_of(&a.shared) == seg) {
                 result = Err(MountError::AlreadyMounted);
                 return;
             }
@@ -530,9 +730,7 @@ impl Inventory {
                 return;
             }
             // Added nodes make way, then come back: the content may take their path, and changes the text they inherit.
-            for seg in snap.adds.get(&host).cloned().unwrap_or_default() {
-                snap.take_out(log, node(seg, 0));
-            }
+            snap.take_out_added(log, host);
             let (key, place) = (snap.key(host).to_owned(), snap.place_of(host));
             let children = shared.store.children(0).len() as u32;
             snap.mounts.insert(seg, mount(seg, shared.clone(), host, &key, Origin::Filling, place));
@@ -567,9 +765,14 @@ impl Inventory {
     }
 
     pub fn subscribe(&self, notify: Notify, ctx: *mut c_void) -> u64 {
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
-        let subscriber = Subscriber { token, notify, ctx: ctx as usize, active: AtomicBool::new(true),
-                                      calling: Mutex::new(()) };
+        let ctx = ctx as usize;
+        self.listen(Box::new(move || notify(ctx as *mut c_void)))
+    }
+
+    fn listen(&self, notify: Box<dyn Fn() + Send + Sync>) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1); // for all inventories: NOTIFYING mixes theirs
+        let token = NEXT.fetch_add(1, Ordering::Relaxed);
+        let subscriber = Subscriber { token, notify, active: AtomicBool::new(true), calling: Mutex::new(()) };
         self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(subscriber));
         token
     }
@@ -577,16 +780,19 @@ impl Inventory {
     /// Once it returns, `token`'s callback is not running and won't run again (from inside that callback, it
     /// returns at once: the call in progress is the caller's own).
     pub fn unsubscribe(&self, token: u64) {
-        let removed = {
-            let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-            subscribers.iter().position(|s| s.token == token).map(|i| subscribers.remove(i))
-        };
-        if let Some(s) = removed {
-            s.active.store(false, Ordering::Release);
+        if let Some(s) = self.forget(token) {
             if !notifying(token) {
                 drop(s.calling.lock().unwrap_or_else(|e| e.into_inner()));
             }
         }
+    }
+
+    /// Like unsubscribe(), but a call in progress may still end later.
+    fn forget(&self, token: u64) -> Option<Arc<Subscriber>> {
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let subscriber = subscribers.iter().position(|s| s.token == token).map(|i| subscribers.remove(i))?;
+        subscriber.active.store(false, Ordering::Release);
+        Some(subscriber)
     }
 
     /// Called with no inventory lock held, so a callback may call back in. A write from inside a callback doesn't
@@ -600,7 +806,7 @@ impl Inventory {
                 continue;
             }
             NOTIFYING.with(|n| n.borrow_mut().push(s.token));
-            (s.notify)(s.ctx as *mut c_void);
+            (s.notify)();
             NOTIFYING.with(|n| n.borrow_mut().pop());
         }
     }
@@ -636,7 +842,8 @@ fn mount(seg: u32, shared: Arc<Shared>, host: NodeId, key: &str, origin: Origin,
 }
 
 fn check_fillable(snap: &Snapshot, host: NodeId) -> Result<u32, MountError> {
-    if host == ROOT || snap.resolve(host).is_none() {
+    let not_filled_here = snap.linked_children(host).is_some(); // a linked inventory's node is filled over there
+    if host == ROOT || not_filled_here || snap.resolve(host).is_none() {
         return Err(MountError::NotAHost);
     }
     if snap.fills.contains_key(&host) {

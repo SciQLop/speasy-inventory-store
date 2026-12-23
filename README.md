@@ -7,6 +7,8 @@ A native store for [speasy](https://github.com/SciQLop/speasy)'s inventory, writ
 - **Searchable:** SciQLop's product search (fuzzy matching and BM25F) runs inside the store, on all cores.
 - **Grows lazily:** providers and lazy nodes attach as speasy loads them; every change is logged, so views follow
   it row by row.
+- **Nests:** `attach(key, inventory)` shows a whole inventory inside another one, live. Readers and searches see one
+  inventory; an application adds its own products next to speasy's without writing into speasy's.
 - **Takes products added one by one** at any path (`add`, `remove`): virtual products, scenes, plugin nodes. They survive
   a provider's refresh.
 - **Editable while it is built:** until `finish()`, nodes and metadata can be read, changed and removed like nested dicts,

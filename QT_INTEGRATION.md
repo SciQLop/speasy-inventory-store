@@ -80,6 +80,7 @@ So the inventory (`src/inventory.rs`) is one logical store whose pieces are immu
 - **attached under the root, by key:** a provider's tree, when it starts. Attaching the same key again replaces it;
 - **filling a childless node:** a lazy node loading. The node keeps its id, and its content comes from the filling
   segment's root;
+- **another inventory, attached by key:** an application's own inventory holds speasy's. The C interface sees one inventory;
 - **added at a path:** one product at a time (virtual products, scenes, plugin nodes), after the provider's own children.
 
 Node ids are `segment << 32 | row`, and the root is 0.
